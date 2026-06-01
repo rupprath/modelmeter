@@ -5,6 +5,7 @@ pub mod schema;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, Transaction};
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -43,16 +44,23 @@ impl Database {
             .with_context(|| format!("failed to create data dir {}", dir.display()))?;
         let path = dir.join("modelmeter.db");
 
-        let (db_key, key_is_new) = SecretStore::new()
+        let (db_key, _key_is_new) = SecretStore::new()
             .get_or_generate_db_key()
             .context("failed to obtain database encryption key from keystore")?;
 
         // Migration path: existing plaintext database from an older install.
+        // Triggered by header detection rather than key_is_new so that a
+        // partially-completed migration (key stored but rename never finished)
+        // is retried correctly on the next launch.
         // PRAGMA rekey only works on already-encrypted databases; to encrypt a
         // plaintext database we must export via sqlcipher_export() instead.
-        if key_is_new && path.exists() {
+        if path.exists() && is_sqlite_plaintext(&path) {
             let conn = Connection::open(&path)
                 .with_context(|| format!("failed to open plaintext database at {}", path.display()))?;
+            // PRAGMA key = '' tells SQLCipher to treat this connection as
+            // plaintext. Without it SQLCipher v4 rejects unencrypted files.
+            conn.execute_batch("PRAGMA key = '';")
+                .context("failed to set plaintext key pragma")?;
             conn.execute_batch(
                 "PRAGMA journal_mode = WAL;
                  PRAGMA foreign_keys = ON;
@@ -174,6 +182,17 @@ impl Database {
         tx.commit().context("commit transaction")?;
         Ok(result)
     }
+}
+
+/// Returns true if `path` starts with the SQLite magic header, indicating an
+/// unencrypted file. SQLCipher encrypts the entire file including the header,
+/// so any file whose first bytes are "SQLite format 3" is plaintext.
+fn is_sqlite_plaintext(path: &Path) -> bool {
+    let mut buf = [0u8; 15];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map(|_| buf == *b"SQLite format 3")
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
