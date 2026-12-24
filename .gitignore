@@ -1,12 +1,49 @@
+# Build output and dependencies
 node_modules/
 dist/
 target/
 src-tauri/gen/
-app-icon.png
-*.log
-.claude/
-tmp/
 deps/
+coverage/
+*.tsbuildinfo
+
+# Local working files
+app-icon.png
+todo.md
+tmp/
+*.log
+*.tmp
+*.orig
+*.rej
+*.swp
+*~
 **/__pycache__/
 *.pyc
-todo.md
+
+# Operating system and sync clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+# Seafile conflict copies carry the account's email address in their name
+*SFConflict*
+
+# Credentials and keys: never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.credentials.json
+.claude/
+.claude.json
+.claude-accounts/
+
+# ModelMeter's own data, should a copy ever land in the repo
+*.db
+*.db-wal
+*.db-shm
+*.db.*.bak
+*.bak
+modelmeter-startup-error.txt
