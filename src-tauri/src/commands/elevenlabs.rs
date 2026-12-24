@@ -18,9 +18,12 @@
 use serde::Serialize;
 use tauri::State;
 
-use modelmeter_core::{crud, providers::elevenlabs::ElevenLabsProvider};
+use modelmeter_core::{
+    crud,
+    providers::{creds_accessor_for_row, elevenlabs::ElevenLabsProvider},
+};
 
-use crate::{error::CommandResult, state::AppState};
+use crate::{alerts, error::CommandResult, state::AppState};
 
 #[derive(Debug, Serialize)]
 pub struct DayCreditsDto {
@@ -51,20 +54,35 @@ pub struct ElevenLabsStateDto {
 
 /// Returns the ElevenLabs dashboard card data: live subscription snapshot +
 /// daily credit history from the local DB over `[since_ts, until_ts)`.
+///
+/// `provider_id` selects the account: the live snapshot is fetched with that
+/// account's own key, so several ElevenLabs accounts each show their own
+/// subscription.
 #[tauri::command]
 pub async fn get_elevenlabs_state(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     provider_id: i64,
     since_ts: i64,
     until_ts: i64,
 ) -> CommandResult<ElevenLabsStateDto> {
-    let accessor = state.secrets.accessor_for("elevenlabs");
+    let row = state
+        .db
+        .with_conn(move |c| crud::get_provider(c, provider_id))?
+        .filter(|row| row.provider_type == "elevenlabs")
+        .ok_or_else(|| {
+            crate::error::CommandError::new(format!(
+                "provider {provider_id} is not an ElevenLabs account"
+            ))
+        })?;
+    let (accessor, _probe) = creds_accessor_for_row(&row, &state.secrets);
     let provider = ElevenLabsProvider::new(accessor);
 
     let snapshot = provider
         .fetch_subscription_state()
         .await
         .map_err(|e| crate::error::CommandError::new(format!("elevenlabs subscription: {e}")))?;
+    alerts::on_credit_reading(&app, provider_id, &snapshot);
 
     let daily = state
         .db

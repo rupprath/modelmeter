@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getVersion } from "@tauri-apps/api/app";
+import appIcon from "../../assets/icon.png";
 
 interface Props {
   showMaximize?: boolean;
@@ -8,6 +10,7 @@ interface Props {
 
 export function TitleBar({ showMaximize = true, closeAction = "hide" }: Props) {
   const [maximized, setMaximized] = useState(false);
+  const [version, setVersion] = useState<string | null>(null);
 
   useEffect(() => {
     const win = getCurrentWindow();
@@ -21,6 +24,7 @@ export function TitleBar({ showMaximize = true, closeAction = "hide" }: Props) {
     };
 
     init().catch(() => {});
+    getVersion().then(setVersion).catch(() => {});
 
     return () => {
       unlisten?.();
@@ -37,8 +41,9 @@ export function TitleBar({ showMaximize = true, closeAction = "hide" }: Props) {
   return (
     <div className="mm-titlebar" data-tauri-drag-region>
       <div className="mm-title">
-        <div className="mm-title-icon" />
+        <img className="mm-title-icon" src={appIcon} alt="" aria-hidden="true" draggable={false} />
         <span>ModelMeter</span>
+        {version && <span className="mm-title-version">v{version}</span>}
       </div>
       <div className="mm-wctrls">
         <button className="mm-wctrl" title="Minimize" aria-label="Minimize" onClick={handleMinimize}>

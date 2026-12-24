@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { MemoryRouter, Routes, Route, Navigate } from "react-router-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { LogicalSize } from "@tauri-apps/api/dpi";
@@ -7,46 +7,47 @@ import { AppShell } from "./components/layout/AppShell";
 import { TitleBar } from "./components/layout/TitleBar";
 import { Dashboard } from "./pages/Dashboard";
 import { Providers } from "./pages/Providers";
+import { ProviderDetail } from "./pages/ProviderDetail";
+import { Alerts } from "./pages/Alerts";
+import { AddSubscription } from "./pages/AddSubscription";
+import { AlertsProvider } from "./components/alerts/AlertsContext";
+import { useLiveData } from "./components/alerts/useLiveData";
+import { ADD_SUBSCRIPTION } from "./components/subscriptions/format";
 import { GeneralSettings } from "./pages/settings/GeneralSettings";
 
 import { listProviders, listProviderKinds, getSyncStatus, triggerSyncAll, onProviderSyncComplete, getConfig } from "./lib/tauri";
-import { type Provider, type ProviderKindMeta, type SyncStatus } from "./lib/types";
+import { onClaudeSubscriptionsChanged } from "./lib/subscriptions";
+import { type ProviderKindMeta } from "./lib/types";
 import { applyThemePref, onThemeChanged, type ThemePref } from "./lib/theme";
 
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
-  return Promise.race([
-    p,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error("timeout")), ms),
-    ),
-  ]);
-}
+/** Whatever can change the provider list or the sync state. */
+const onAnyChange = (reload: () => void): Promise<() => void> =>
+  Promise.all([onProviderSyncComplete(reload), onClaudeSubscriptionsChanged(reload)]).then(
+    (unsubs) => () => unsubs.forEach((fn) => fn()),
+  );
 
 function AppRoutes() {
-  const [providers, setProviders] = useState<Provider[] | null>(null);
-  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const { data: list, error: listError, reload: reloadProviders } = useLiveData(listProviders, onAnyChange);
+  const { data: syncStatus, reload: reloadStatus } = useLiveData(getSyncStatus, onAnyChange);
   const [providerKinds, setProviderKinds] = useState<ProviderKindMeta[]>([]);
+  /** Show the app without providers rather than wait any longer. */
+  const [timedOut, setTimedOut] = useState(false);
+  const providers = list ?? (listError !== null || timedOut ? [] : null);
 
-  const refreshProviders = () => {
-    listProviders().then(setProviders).catch(() => {});
-    getSyncStatus().then(setSyncStatus).catch(() => {});
-  };
+  const refreshProviders = useCallback(() => {
+    void reloadProviders();
+    void reloadStatus();
+  }, [reloadProviders, reloadStatus]);
 
   useEffect(() => {
-    withTimeout(listProviders(), 5000).then(setProviders).catch(() => setProviders([]));
     listProviderKinds().then(setProviderKinds).catch(() => {});
-    getSyncStatus().then(setSyncStatus).catch(() => {});
-
-    const unsub = onProviderSyncComplete(refreshProviders);
-
-    return () => {
-      unsub.then((fn) => fn());
-    };
+    const timer = setTimeout(() => setTimedOut(true), 5000);
+    return () => clearTimeout(timer);
   }, []);
 
   const handleRefresh = () => {
     triggerSyncAll().catch(() => {});
-    getSyncStatus().then(setSyncStatus).catch(() => {});
+    void reloadStatus();
   };
 
   if (providers === null) {
@@ -71,6 +72,14 @@ function AppRoutes() {
         }
       />
       <Route
+        path="/provider/:id"
+        element={
+          <AppShell onRefresh={handleRefresh}>
+            <ProviderDetail providers={providers} syncStatus={syncStatus} />
+          </AppShell>
+        }
+      />
+      <Route
         path="/providers"
         element={
           <AppShell onRefresh={handleRefresh}>
@@ -81,6 +90,22 @@ function AppRoutes() {
               lastSyncedAt={lastSyncedAt}
               onProvidersChanged={refreshProviders}
             />
+          </AppShell>
+        }
+      />
+      <Route
+        path={ADD_SUBSCRIPTION}
+        element={
+          <AppShell onRefresh={handleRefresh}>
+            <AddSubscription />
+          </AppShell>
+        }
+      />
+      <Route
+        path="/alerts"
+        element={
+          <AppShell onRefresh={handleRefresh}>
+            <Alerts providers={providers} />
           </AppShell>
         }
       />
@@ -131,7 +156,9 @@ export default function App() {
 
   return (
     <MemoryRouter>
-      <AppRoutes />
+      <AlertsProvider>
+        <AppRoutes />
+      </AlertsProvider>
     </MemoryRouter>
   );
 }

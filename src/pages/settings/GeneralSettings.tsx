@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { Toolbar } from "../../components/layout/Toolbar";
 import { getConfig, setConfig, type AppSettings } from "../../lib/tauri";
 import { applyThemePref, emitThemeChanged, type ThemePref } from "../../lib/theme";
 import { type SyncStatus } from "../../lib/types";
+
+const GITHUB_RELEASES_URL = "https://github.com/rupprath/modelmeter/releases";
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -58,20 +61,39 @@ export function GeneralSettings({ syncStatus, lastSyncedAt }: Props) {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [version, setVersion] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     getConfig().then((cfg) => {
       setSettings(cfg);
     }).catch(() => {});
+    getVersion().then(setVersion).catch(() => {});
   }, []);
 
   // Clear any pending "Saved" toast timer if the component unmounts mid-toast.
   useEffect(() => {
     return () => {
       if (savedTimerRef.current !== null) clearTimeout(savedTimerRef.current);
+      if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
     };
   }, []);
+
+  const handleCopyUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(GITHUB_RELEASES_URL);
+      setCopied(true);
+      if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => {
+        setCopied(false);
+        copiedTimerRef.current = null;
+      }, 2000);
+    } catch {
+      // Clipboard may be unavailable; user can still select the URL text manually.
+    }
+  };
 
   const save = async (next: AppSettings) => {
     setSaving(true);
@@ -208,6 +230,50 @@ export function GeneralSettings({ syncStatus, lastSyncedAt }: Props) {
               onBlur={() => handleRetentionMb(settings.retention_max_size_mb)}
             />
             <span style={{ fontSize: 12, color: "var(--mm-text-3)" }}>MB</span>
+          </div>
+        </Row>
+
+        {/* About */}
+        <SectionHeader title="About" />
+        <Row label="Version">
+          <span style={{ fontSize: 12, color: "var(--mm-text-2)", fontVariantNumeric: "tabular-nums" }}>
+            {version ? `v${version}` : "—"}
+          </span>
+        </Row>
+        <div
+          style={{
+            fontSize: 11,
+            color: "var(--mm-text-3)",
+            lineHeight: 1.5,
+            padding: "8px 0 4px",
+          }}
+        >
+          ModelMeter does not check for updates. By design, the application itself never
+          contacts the author or any analytics service (no telemetry, no version pings); Claude
+          subscriptions are read by running your installed Claude Code, which contacts Anthropic
+          itself. To see whether a newer release is available, visit the GitHub releases page
+          and compare it to the version shown above.
+        </div>
+        <Row
+          label="Check for updates manually"
+          hint="Copy this URL and open it in your browser to see the latest release"
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <input
+              className="mm-input"
+              readOnly
+              value={GITHUB_RELEASES_URL}
+              onFocus={(e) => e.currentTarget.select()}
+              style={{ width: 280, fontSize: 11, fontFamily: "var(--mm-font-mono)" }}
+            />
+            <button
+              className="mm-btn"
+              style={{ height: 28, fontSize: 11 }}
+              onClick={handleCopyUrl}
+              title="Copy URL to clipboard"
+            >
+              {copied ? "Copied" : "Copy"}
+            </button>
           </div>
         </Row>
       </div>

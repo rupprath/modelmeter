@@ -12,9 +12,9 @@ use serde::Deserialize;
 use tracing::{debug, warn};
 
 use super::{
-    build_clients, check_status, map_reqwest_err, resolve_creds, unix_now, Balance,
-    BalanceShape, BoxFuture, BucketGranularity, CostSource, CredsAccessor, InvalidReason,
-    KeyValidation, Provider, ProviderDescriptor, ProviderError, TimeRange,
+    build_clients, check_status, map_reqwest_err, merge_usage_records, resolve_creds, unix_now,
+    Balance, BalanceShape, BoxFuture, BucketGranularity, CostSource, CredsAccessor,
+    InvalidReason, KeyValidation, Provider, ProviderDescriptor, ProviderError, TimeRange,
     UsageRecord,
 };
 use zeroize::Zeroizing;
@@ -63,11 +63,11 @@ impl OpenAiProvider {
 // ProviderDescriptor
 // ---------------------------------------------------------------------------
 
-fn build(creds: CredsAccessor, _aux: Option<&str>) -> Box<dyn Provider> {
+fn build(creds: CredsAccessor) -> Box<dyn Provider> {
     Box::new(OpenAiProvider::new(creds))
 }
 
-fn build_with_key(key: Zeroizing<String>, _aux: Option<&str>) -> Box<dyn Provider> {
+fn build_with_key(key: Zeroizing<String>) -> Box<dyn Provider> {
     Box::new(OpenAiProvider::new(move || Ok(key.clone())))
 }
 
@@ -77,12 +77,16 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     short: "O",
     color: "#10a37f",
     key_docs_url: Some("https://platform.openai.com/settings/organization/admin-keys"),
-    key_label: "API key",
+    key_label: "Admin API key",
+    key_help: Some(
+        "Needs an Admin API key. Project keys (sk-proj-…) and standard user keys cannot read \
+         usage and cost data. Create an admin key at \
+         platform.openai.com/settings/organization/admin-keys.",
+    ),
     key_is_secret: true,
     key_required: true,
-    aux_field_label: None,
-    aux_field_hint: None,
-    aux_field_validator: None,
+    allows_multiple: true,
+    reports_cost_usd: true,
     build,
     build_with_key,
 };
@@ -201,6 +205,78 @@ fn parse_line_item(s: &str) -> (Option<String>, Option<String>) {
     }
 }
 
+/// Label used when the costs endpoint reports an amount with no line item.
+const UNLABELLED_COST: &str = "Other";
+
+/// The `model` a cost line item is stored under.
+///
+/// - `"gpt-4o-2024-08-06, Input"` → `"gpt-4o-2024-08-06"` (matches the model
+///   name the usage endpoints report, so tokens and cost line up per model)
+/// - a line item that names no model (`"web search tool calls"`,
+///   `"code interpreter"`) → the line item itself, so it shows as its own row
+///   in a per-model breakdown rather than being merged into a model or into
+///   an anonymous bucket
+/// - no line item at all → `"Other"`
+fn cost_row_model(line_item: Option<&str>) -> String {
+    let Some(item) = line_item.map(str::trim).filter(|s| !s.is_empty()) else {
+        return UNLABELLED_COST.to_string();
+    };
+    match parse_line_item(item) {
+        (Some(model), _) if !model.is_empty() => model,
+        _ => item.to_string(),
+    }
+}
+
+/// Converts one parsed costs page into one `UsageRecord` per line item.
+/// Callers merge the result with `merge_usage_records` so that line items
+/// sharing a model and day are summed into a single record.
+fn cost_records_from_page(page: &CostPage) -> Result<Vec<UsageRecord>, ProviderError> {
+    let mut records = Vec::new();
+    for bucket in &page.data {
+        for result in &bucket.results {
+            if result.amount.currency.to_lowercase() != "usd" {
+                return Err(ProviderError::MalformedResponse(format!(
+                    "openai/costs: unexpected currency '{}'",
+                    result.amount.currency
+                )));
+            }
+
+            let metric = result
+                .line_item
+                .as_deref()
+                .map(parse_line_item)
+                .and_then(|(_, metric)| metric);
+
+            let metadata = serde_json::json!({
+                "line_item": result.line_item,
+                "metric": metric,
+                "project_id": result.project_id,
+                "amount_usd": result.amount.value,
+            });
+
+            records.push(UsageRecord {
+                id: 0,
+                provider_id: 0,
+                provider: DESCRIPTOR.slug.to_string(),
+                model: cost_row_model(result.line_item.as_deref()),
+                bucket_start: bucket.start_time,
+                bucket_end: bucket.end_time,
+                bucket_granularity: BucketGranularity::Day,
+                input_tokens: None,
+                output_tokens: None,
+                cache_creation_tokens: None,
+                cache_read_tokens: None,
+                request_count: None,
+                cost_usd: Some(result.amount.value),
+                cost_source: CostSource::Reported,
+                provider_metadata: Some(metadata.to_string()),
+                fetched_at: 0,
+            });
+        }
+    }
+    Ok(records)
+}
+
 // ---------------------------------------------------------------------------
 // Internal fetch helpers
 // ---------------------------------------------------------------------------
@@ -299,7 +375,8 @@ impl OpenAiProvider {
     }
 
     /// Fetches all pages from the costs endpoint for the given range.
-    /// Returns one `UsageRecord` per line item per daily bucket.
+    /// Returns one `UsageRecord` per model (or non-model label) per daily
+    /// bucket, its cost the sum of every line item reported for it.
     ///
     /// The costs API uses daily granularity; ranges shorter than one day produce no
     /// new cost buckets and may be rejected by the API, so we skip them.
@@ -343,47 +420,7 @@ impl OpenAiProvider {
             let page: CostPage = serde_json::from_slice(&body)
                 .map_err(|e| ProviderError::MalformedResponse(format!("openai/costs: {e}")))?;
 
-            for bucket in &page.data {
-                for result in &bucket.results {
-                    if result.amount.currency.to_lowercase() != "usd" {
-                        return Err(ProviderError::MalformedResponse(format!(
-                            "openai/costs: unexpected currency '{}'",
-                            result.amount.currency
-                        )));
-                    }
-
-                    let (model, metric) = result
-                        .line_item
-                        .as_deref()
-                        .map(parse_line_item)
-                        .unwrap_or((None, None));
-
-                    let metadata = serde_json::json!({
-                        "line_item": result.line_item,
-                        "metric": metric,
-                        "project_id": result.project_id,
-                    });
-
-                    records.push(UsageRecord {
-                        id: 0,
-                        provider_id: 0,
-                        provider: DESCRIPTOR.slug.to_string(),
-                        model: model.unwrap_or_default(),
-                        bucket_start: bucket.start_time,
-                        bucket_end: bucket.end_time,
-                        bucket_granularity: BucketGranularity::Day,
-                        input_tokens: None,
-                        output_tokens: None,
-                        cache_creation_tokens: None,
-                        cache_read_tokens: None,
-                        request_count: None,
-                        cost_usd: Some(result.amount.value),
-                        cost_source: CostSource::Reported,
-                        provider_metadata: Some(metadata.to_string()),
-                        fetched_at: 0,
-                    });
-                }
-            }
+            records.extend(cost_records_from_page(&page)?);
 
             if !page.has_more {
                 break;
@@ -394,6 +431,11 @@ impl OpenAiProvider {
             }
         }
 
+        // Several line items map to the same (model, day) — e.g.
+        // "gpt-4o, input" and "gpt-4o, output". Sum them into one record each;
+        // a (model, day) can also be split across pages, so merge only once
+        // every page is in.
+        let records = merge_usage_records(records);
         debug!(count = records.len(), "openai costs fetched");
         Ok(records)
     }
@@ -470,13 +512,21 @@ impl Provider for OpenAiProvider {
     /// Auth errors on usage endpoints propagate immediately (the key is bad).
     /// Non-auth errors on individual usage endpoints are logged and skipped so
     /// a key with partial endpoint access still syncs what it can.
-    /// The costs endpoint is always non-fatal (a read-only admin key may lack
-    /// access to it, which just means cost rows are omitted from the sync).
+    ///
+    /// A *permanent* failure of the costs endpoint is non-fatal (a read-only
+    /// admin key may lack access to it, which just means cost rows are omitted
+    /// from the sync). A *transient* one (network, rate limit, 5xx) fails the
+    /// sync so the engine retries: silently dropping cost for a run would
+    /// leave recent days stale.
     fn fetch_usage(&self, range: TimeRange) -> BoxFuture<'_, Result<Vec<UsageRecord>, ProviderError>> {
         Box::pin(async move {
             // Costs use daily granularity; always look back at least 7 days so recently-
-            // posted charges are captured even when last_sync_succeeded_at is recent.
-            let cost_start = range.start.min(range.end.saturating_sub(7 * 86_400));
+            // posted charges are captured even when last_sync_succeeded_at is recent. The
+            // start is floored to the UTC day so every returned bucket is a whole day.
+            let cost_start = range.cost_start();
+            // Hourly usage: start on the hour so the bucket that was still filling
+            // at the previous sync is re-read in full.
+            let range = TimeRange::new(range.usage_start(), range.end);
             let (c, em, im, asp, atr, mo, vs, ci, costs) = tokio::join!(
                 self.fetch_usage_endpoint("completions", range),
                 self.fetch_usage_endpoint("embeddings", range),
@@ -514,11 +564,22 @@ impl Provider for OpenAiProvider {
 
             match costs {
                 Ok(records) => all.extend(records),
+                Err(e) if e.is_transient() => return Err(e),
                 Err(e) => warn!("openai costs endpoint failed, skipping: {}", e),
             }
 
-            Ok(all)
+            // One record per storage key: if two usage endpoints report the
+            // same model in the same hour, their counts are added.
+            Ok(merge_usage_records(all))
         })
+    }
+
+    fn fetch_cost_history(
+        &self,
+        from: i64,
+        until: i64,
+    ) -> BoxFuture<'_, Result<Vec<UsageRecord>, ProviderError>> {
+        Box::pin(self.fetch_costs_range(from, until))
     }
 
     /// Returns month-to-date spend for the current UTC calendar month.
@@ -591,51 +652,14 @@ pub(crate) fn parse_usage_page_json(
     Ok(records)
 }
 
-/// Parses a `CostPage` JSON string into `UsageRecord`s.
+/// Parses a `CostPage` JSON string into `UsageRecord`s, exactly as
+/// `fetch_costs_range` does for each response (line items summed per model
+/// and day).
 #[cfg(test)]
 pub(crate) fn parse_cost_page_json(body: &str) -> Result<Vec<UsageRecord>, ProviderError> {
     let page: CostPage = serde_json::from_str(body)
         .map_err(|e| ProviderError::MalformedResponse(format!("openai/costs: {e}")))?;
-    let mut records = Vec::new();
-    for bucket in &page.data {
-        for result in &bucket.results {
-            if result.amount.currency.to_lowercase() != "usd" {
-                return Err(ProviderError::MalformedResponse(format!(
-                    "openai/costs: unexpected currency '{}'",
-                    result.amount.currency
-                )));
-            }
-            let (model, metric) = result
-                .line_item
-                .as_deref()
-                .map(parse_line_item)
-                .unwrap_or((None, None));
-            let metadata = serde_json::json!({
-                "line_item": result.line_item,
-                "metric": metric,
-                "project_id": result.project_id,
-            });
-            records.push(UsageRecord {
-                id: 0,
-                provider_id: 0,
-                provider: DESCRIPTOR.slug.to_string(),
-                model: model.unwrap_or_default(),
-                bucket_start: bucket.start_time,
-                bucket_end: bucket.end_time,
-                bucket_granularity: BucketGranularity::Day,
-                input_tokens: None,
-                output_tokens: None,
-                cache_creation_tokens: None,
-                cache_read_tokens: None,
-                request_count: None,
-                cost_usd: Some(result.amount.value),
-                cost_source: CostSource::Reported,
-                provider_metadata: Some(metadata.to_string()),
-                fetched_at: 0,
-            });
-        }
-    }
-    Ok(records)
+    Ok(merge_usage_records(cost_records_from_page(&page)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +688,58 @@ mod tests {
     fn parse_line_item_extra_commas_uses_first_split() {
         let (model, _metric) = parse_line_item("gpt-4o, Input, extra");
         assert_eq!(model.as_deref(), Some("gpt-4o"));
+    }
+
+    #[test]
+    fn cost_row_model_uses_model_part_of_line_item() {
+        assert_eq!(cost_row_model(Some("gpt-4o-2024-08-06, Input")), "gpt-4o-2024-08-06");
+        assert_eq!(cost_row_model(Some("gpt-4o-2024-08-06, Output")), "gpt-4o-2024-08-06");
+    }
+
+    #[test]
+    fn cost_row_model_keeps_non_model_line_items_readable() {
+        assert_eq!(cost_row_model(Some("web search tool calls")), "web search tool calls");
+        assert_eq!(cost_row_model(Some("  code interpreter ")), "code interpreter");
+    }
+
+    #[test]
+    fn cost_row_model_never_returns_empty() {
+        assert_eq!(cost_row_model(None), "Other");
+        assert_eq!(cost_row_model(Some("")), "Other");
+        assert_eq!(cost_row_model(Some("   ")), "Other");
+        // A line item that is only a metric still gets a non-empty label.
+        assert_eq!(cost_row_model(Some(", Input")), ", Input");
+    }
+
+    #[test]
+    fn parse_cost_page_sums_line_items_per_model() {
+        let body = r#"{
+            "object": "page", "has_more": false, "next_page": null,
+            "data": [{
+                "start_time": 1748736000, "end_time": 1748822400,
+                "results": [
+                    {"amount": {"value": 1.50, "currency": "usd"},
+                     "line_item": "gpt-4o-2024-08-06, Input", "project_id": null},
+                    {"amount": {"value": "0.75", "currency": "usd"},
+                     "line_item": "gpt-4o-2024-08-06, Output", "project_id": null},
+                    {"amount": {"value": 0.40, "currency": "usd"},
+                     "line_item": "web search tool calls", "project_id": null}
+                ]
+            }]
+        }"#;
+        let records = parse_cost_page_json(body).unwrap();
+        assert_eq!(records.len(), 2, "two storage keys: the model and the non-model label");
+
+        let gpt = records.iter().find(|r| r.model == "gpt-4o-2024-08-06").unwrap();
+        assert!((gpt.cost_usd.unwrap() - 2.25).abs() < 1e-9);
+        // Both line items stay inspectable in the metadata.
+        let meta: serde_json::Value =
+            serde_json::from_str(gpt.provider_metadata.as_deref().unwrap()).unwrap();
+        assert_eq!(meta["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(meta["parts"][0]["line_item"], "gpt-4o-2024-08-06, Input");
+
+        let search = records.iter().find(|r| r.model == "web search tool calls").unwrap();
+        assert!((search.cost_usd.unwrap() - 0.40).abs() < 1e-9);
     }
 
     #[test]

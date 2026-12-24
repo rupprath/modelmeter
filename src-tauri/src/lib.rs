@@ -1,7 +1,10 @@
-#![forbid(unsafe_code)]
+// Not `forbid`: `startup_error` makes one call to show a Windows message box.
+#![deny(unsafe_code)]
 
+mod alerts;
 mod commands;
 mod error;
+mod startup_error;
 mod state;
 
 use modelmeter_core::{
@@ -9,42 +12,87 @@ use modelmeter_core::{
     db::Database,
     logging::init_tracing,
     secrets::SecretStore,
+    subscriptions::Subscriptions,
     sync::SyncCoordinator,
 };
 
 use commands::{
-    claude_code::{get_cached_claude_code_result, get_claude_code_plan_usage},
+    alerts::{
+        delete_budget, dismiss_alert, get_alert_settings, get_budget_overview, list_alerts,
+        set_alert_settings, set_budget, snooze_alert,
+    },
     elevenlabs::get_elevenlabs_state,
     providers::{
-        add_provider, list_provider_kinds, list_providers, remove_provider, validate_provider_key,
+        add_provider, list_provider_kinds, list_providers, remove_provider, reorder_providers,
+        replace_provider_key, test_provider_key, update_provider, validate_provider_key,
     },
-    queries::{get_latest_balance, get_usage_summary},
+    queries::{get_latest_balance, get_provider_detail, get_usage_summary},
     settings::{get_config, set_config},
-    sync::{get_sync_status, trigger_sync_all},
-    xai::get_xai_monthly_history,
+    subscriptions::{
+        add_claude_subscription, get_claude_program, get_claude_sign_in, list_claude_subscriptions,
+        open_claude_sign_in, propose_claude_folder, refresh_claude_subscription,
+        resume_claude_checks, set_claude_program_path, SUBSCRIPTIONS_CHANGED,
+    },
+    sync::{get_sync_status, trigger_sync_all, trigger_sync_provider},
 };
 
 use tauri::{
+    image::Image,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager,
 };
 
+const TRAY_ICON_BYTES: &[u8] = include_bytes!("../icons/128x128.png");
+
 use state::AppState;
+
+/// The tray icon without a badge.
+///
+/// Uses the high-res PNG so Windows can downscale it to any tray DPI with
+/// antialiasing, rather than picking the cramped 16x16 frame embedded in
+/// icon.ico.
+fn tray_icon(app: &tauri::AppHandle) -> tauri::Result<Image<'static>> {
+    Image::from_bytes(TRAY_ICON_BYTES)
+        .or_else(|e| app.default_window_icon().cloned().map(Image::to_owned).ok_or(e))
+}
+
+/// Brings the main window to the front, also if it is hidden or minimized.
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cfg = load_config().unwrap_or_default();
     let _ = init_tracing(cfg.log.level.as_str());
 
-    let db = Database::open().expect("failed to open database");
+    let db = Database::open().unwrap_or_else(|e| startup_error::exit_with(&e));
     let secrets = SecretStore::new();
 
-    let (sync, mut events_rx) =
-        SyncCoordinator::new(db.clone(), secrets.clone(), cfg.clone());
+    let subscriptions =
+        Subscriptions::new(db.clone()).unwrap_or_else(|e| startup_error::exit_with(&e));
+    let mut subscription_changes = subscriptions.changes();
 
-    tauri::Builder::default()
-        .manage(AppState { db, secrets, sync: sync.clone() })
+    let (sync, mut events_rx) = SyncCoordinator::with_subscriptions(
+        db.clone(),
+        secrets.clone(),
+        cfg.clone(),
+        subscriptions.clone(),
+    );
+
+    let app = tauri::Builder::default()
+        // First, so that a second copy of the app ends before anything else
+        // starts: `build` below does not return in it, and the copy that is
+        // already running shows its window.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
+        .plugin(tauri_plugin_notification::init())
+        .manage(AppState { db, secrets, sync: sync.clone(), subscriptions })
+        .manage(alerts::AlertDelivery::default())
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
@@ -75,17 +123,13 @@ pub fn run() {
             let pause_for_menu = pause_item.clone();
             let app_for_tray = app_handle.clone();
 
-            let tray = TrayIconBuilder::new()
-                .icon(app.default_window_icon().cloned().unwrap())
+            let tray = TrayIconBuilder::with_id(alerts::TRAY_ID)
+                .icon(tray_icon(&app_handle)?)
+                .tooltip(alerts::tooltip(0))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |ah, event| match event.id.as_ref() {
-                    "open" | "settings" => {
-                        if let Some(w) = ah.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    "open" | "settings" => show_main_window(ah),
                     "sync_now" => {
                         let ah = ah.clone();
                         tauri::async_runtime::spawn(async move {
@@ -103,6 +147,8 @@ pub fn run() {
                             } else {
                                 state.sync.resume().await;
                             }
+                            // The time of the next check has changed.
+                            state.subscriptions.notify_changed(None);
                         });
                     }
                     "quit" => ah.exit(0),
@@ -119,8 +165,7 @@ pub fn run() {
                             if w.is_visible().unwrap_or(false) {
                                 let _ = w.hide();
                             } else {
-                                let _ = w.show();
-                                let _ = w.set_focus();
+                                show_main_window(&app_for_tray);
                             }
                         }
                     }
@@ -141,6 +186,12 @@ pub fn run() {
                 });
             }
 
+            // ── Alerts: now, and as time passes ─────────────────────────────
+            let app_for_alerts = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                alerts::refresh_regularly(&app_for_alerts).await;
+            });
+
             // ── Sync coordinator startup ────────────────────────────────────
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = sync.start().await {
@@ -148,7 +199,26 @@ pub fn run() {
                 }
             });
 
-            // ── Forward ProviderSyncComplete events to frontend ─────────────
+            // ── Forward changes of Claude subscriptions to frontend ─────────
+            let app_for_subscriptions = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                use modelmeter_core::subscriptions::SubscriptionsChanged;
+                use tokio::sync::broadcast::error::RecvError;
+                loop {
+                    let change = match subscription_changes.recv().await {
+                        Ok(change) => change,
+                        // Some were missed: any may have changed.
+                        Err(RecvError::Lagged(_)) => SubscriptionsChanged { provider_id: None },
+                        Err(RecvError::Closed) => break,
+                    };
+                    if let Err(e) = app_for_subscriptions.emit(SUBSCRIPTIONS_CHANGED, change) {
+                        tracing::warn!("failed to emit {SUBSCRIPTIONS_CHANGED}: {e}");
+                    }
+                }
+            });
+
+            // ── Forward ProviderSyncComplete events to frontend, then
+            //    evaluate the alert rules against the new data ───────────────
             tauri::async_runtime::spawn(async move {
                 loop {
                     match events_rx.recv().await {
@@ -156,11 +226,13 @@ pub fn run() {
                             if let Err(e) = app_handle.emit("provider-sync-complete", &evt) {
                                 tracing::warn!("failed to emit provider-sync-complete: {e}");
                             }
+                            alerts::refresh(&app_handle).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!(
                                 "sync events lagged by {n}; some frontend updates dropped"
                             );
+                            alerts::refresh(&app_handle).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -174,6 +246,11 @@ pub fn run() {
             list_providers,
             add_provider,
             remove_provider,
+            update_provider,
+            reorder_providers,
+            // Provider keys
+            replace_provider_key,
+            test_provider_key,
             // Key validation
             validate_provider_key,
             // Provider catalog
@@ -181,20 +258,60 @@ pub fn run() {
             // Widget queries
             get_latest_balance,
             get_usage_summary,
+            get_provider_detail,
             // Settings / config
             get_config,
             set_config,
             // Sync engine
             trigger_sync_all,
+            trigger_sync_provider,
             get_sync_status,
-            // Claude Code plan usage
-            get_claude_code_plan_usage,
-            get_cached_claude_code_result,
-            // x.ai monthly invoice history
-            get_xai_monthly_history,
+            // Claude subscriptions
+            list_claude_subscriptions,
+            add_claude_subscription,
+            refresh_claude_subscription,
+            get_claude_program,
+            set_claude_program_path,
+            resume_claude_checks,
+            propose_claude_folder,
+            get_claude_sign_in,
+            open_claude_sign_in,
             // ElevenLabs subscription + daily credits
             get_elevenlabs_state,
+            // Budgets
+            get_budget_overview,
+            set_budget,
+            delete_budget,
+            // Alerts
+            list_alerts,
+            dismiss_alert,
+            snooze_alert,
+            get_alert_settings,
+            set_alert_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    // Remove keystore entries queued for deletion: the retired x.ai key (once,
+    // after the migration that dropped x.ai) and any entry a provider removal
+    // could not delete earlier. Best effort; never blocks startup. Only here,
+    // where this is known to be the only copy of the app, and before `run`
+    // opens the window and starts syncing.
+    {
+        let state = app.state::<AppState>();
+        modelmeter_core::manage::process_pending_keystore_deletions(&state.db, &state.secrets);
+    }
+
+    app.run(|app, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = app.state::<AppState>();
+            // Do not leave a running Claude Code behind.
+            state.subscriptions.stop();
+            // The process ends without closing the database; leave all of
+            // it in the one file, so that copying or replacing it is safe.
+            if let Err(e) = state.db.checkpoint() {
+                tracing::warn!("could not checkpoint the database on exit: {e:#}");
+            }
+        }
+    });
 }

@@ -27,5 +27,6 @@ getrandom.workspace = true
 rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [dev-dependencies]
-tokio = { workspace = true }
+# test-util: paused clock, so the sync engine's 30 s retry wait is testable.
+tokio = { workspace = true, features = ["test-util"] }
 wiremock.workspace = true

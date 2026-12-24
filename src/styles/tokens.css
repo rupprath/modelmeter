@@ -40,7 +40,6 @@
   --mm-prov-anthropic: #c96442;
   --mm-prov-claude_code: #cc785c;
   --mm-prov-google: #4285f4;
-  --mm-prov-xai: #52525b;
   --mm-prov-elevenlabs: #7c3aed;
 
   /* Accent */
@@ -167,7 +166,6 @@
 .mm-prov-mark.anthropic   { background: var(--mm-prov-anthropic); }
 .mm-prov-mark.claude_code { background: var(--mm-prov-claude_code); }
 .mm-prov-mark.google      { background: var(--mm-prov-google); }
-.mm-prov-mark.xai         { background: var(--mm-prov-xai); }
 .mm-prov-mark.elevenlabs  { background: var(--mm-prov-elevenlabs); }
 
 /* Button */
@@ -294,11 +292,20 @@
   gap: 8px;
 }
 .mm-title-icon {
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   border-radius: 3px;
-  background: linear-gradient(135deg, var(--mm-accent), var(--mm-prov-anthropic));
   flex: 0 0 auto;
+  object-fit: contain;
+  display: block;
+  -webkit-user-drag: none;
+  user-select: none;
+}
+.mm-title-version {
+  font-size: 10.5px;
+  color: var(--mm-text-4);
+  font-variant-numeric: tabular-nums;
+  margin-left: 2px;
 }
 .mm-wctrls { margin-left: auto; display: flex; height: 100%; }
 .mm-wctrl {
@@ -438,8 +445,7 @@
 }
 
 /* Prominent balance row (above the footer stats). Shown for providers that
-   expose a credit balance — currently x.ai. The aim is to make the balance
-   the eye-level figure on a card whose chart is intentionally empty. */
+   expose a credit balance, to make it the eye-level figure on the card. */
 .sv-balance {
   display: flex;
   align-items: baseline;

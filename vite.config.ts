@@ -8,7 +8,9 @@ export default defineConfig(async () => ({
     port: 5173,
     strictPort: true,
     watch: {
-      ignored: ["**/src-tauri/**"],
+      // The Cargo workspace builds into `target/` at the repo root. Watching
+      // it crashes the dev server (EBUSY) while the linker writes the exe.
+      ignored: ["**/src-tauri/**", "**/target/**", "**/crates/**"],
     },
   },
   envPrefix: ["VITE_", "TAURI_ENV_*"],

@@ -71,7 +71,7 @@ async fn live_validate_subscription_and_usage() {
     let key_for_usage = key.clone();
     let provider = ElevenLabsProvider::new(move || Ok((*key_for_usage).clone()));
     let records = provider
-        .fetch_usage(TimeRange { start: thirty_days_ago, end: now })
+        .fetch_usage(TimeRange::new(thirty_days_ago, now))
         .await
         .expect("fetch_usage should not error");
     let total_credits: i64 = records

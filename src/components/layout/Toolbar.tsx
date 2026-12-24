@@ -15,6 +15,8 @@ interface Props {
 const IDLE_SYNC: SyncStatus = {
   paused: false,
   last_tick_at: null,
+  next_sync_at: null,
+  interval_seconds: 0,
   indicator: "spinner",
   providers: {},
 };

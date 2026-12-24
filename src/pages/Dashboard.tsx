@@ -1,9 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { type Provider, type SyncStatus, type Balance, type PlanUsageResult, type RateLimitWindow, type MonthlySpend, type ElevenLabsState } from "../lib/types";
-import { getLatestBalance, getUsageSummary, getClaudeCodePlanUsage, getCachedClaudeCodeResult, getXaiMonthlyHistory, getElevenLabsState } from "../lib/tauri";
-import { relativeTime, timeUntil } from "../lib/time";
+import { useEffect, useMemo, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import { KeyRound } from "lucide-react";
+import { type Provider, type SyncStatus, type Balance, type ElevenLabsState } from "../lib/types";
+import { getLatestBalance, getProviderDetail, getElevenLabsState } from "../lib/tauri";
+import { relativeTime } from "../lib/time";
 import { Money } from "../components/ui/Money";
 import { DailyBars } from "../components/ui/DailyBars";
+import { type BudgetOverview } from "../lib/alerts";
+import { AlertBanner } from "../components/alerts/AlertBanner";
+import { BudgetMeter } from "../components/alerts/BudgetMeter";
+import { useBudgetOverview } from "../components/alerts/useBudgetOverview";
+import { SubscriptionsSection } from "../components/subscriptions/SubscriptionsSection";
+import { errorText } from "./providers/helpers";
+import "./ProviderDetail.css";
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -11,8 +20,9 @@ type Period = 7 | 14 | 30 | 90;
 
 interface ProviderData {
   provider: Provider;
-  daily: number[];   // oldest → newest, length = max period (90)
+  daily: number[];   // oldest → newest, one per UTC day, length = max period (90)
   balance: number | null;
+  error: string | null; // set when the spend could not be loaded; `daily` is then empty
 }
 
 // Integer formatter shared by the ElevenLabs card's credit readouts.
@@ -25,29 +35,19 @@ function nowSec() {
   return Math.floor(Date.now() / 1000);
 }
 
-function dayBoundaries(daysAgo: number): { since: number; until: number } {
-  const now = nowSec();
-  const DAY = 86400;
-  const until = now - daysAgo * DAY;
-  const since = until - DAY;
-  return { since, until };
-}
-
-function formatAge(fetchedAtSec: number): string {
-  const elapsed = nowSec() - fetchedAtSec;
-  if (elapsed < 60) return "just now";
-  if (elapsed < 3600) return `${Math.floor(elapsed / 60)} minutes ago`;
-  if (elapsed < 86400) return `${Math.floor(elapsed / 3600)} hours ago`;
-  return `${Math.floor(elapsed / 86400)} days ago`;
-}
-
-function syncStatusOf(provider: Provider): "ok" | "warn" | "failed" {
+function syncStatusOf(provider: Provider): "ok" | "warn" | "failed" | "paused" {
+  if (provider.sync_paused) return "paused";
   if (provider.last_sync_status === "ok") return "ok";
   if (provider.last_sync_status === "failed") return "failed";
   return "warn";
 }
 
 // ── Sub-components ────────────────────────────────────────────────────────
+
+/** Tells accounts of the same provider apart. */
+function AccountLabel({ provider }: { provider: Provider }) {
+  return provider.account_label ? <span className="cs-account"> · {provider.account_label}</span> : null;
+}
 
 function PeriodTabs({ period, onChange }: { period: Period; onChange: (p: Period) => void }) {
   const options: Period[] = [7, 14, 30, 90];
@@ -69,10 +69,11 @@ function PeriodTabs({ period, onChange }: { period: Period; onChange: (p: Period
 function SyncStatusPill({ provider }: { provider: Provider }) {
   const status = syncStatusOf(provider);
   const color =
+    status === "paused" ? "var(--mm-text-3)" :
     status === "ok" ? "var(--mm-ok)" :
     status === "warn" ? "var(--mm-warn)" :
     "var(--mm-err)";
-  const label = status === "ok" ? "synced" : status === "warn" ? "stale" : "failed";
+  const label = status === "paused" ? "paused" : status === "ok" ? "synced" : status === "warn" ? "stale" : "failed";
   return (
     <div className="sv-status">
       <span className="dot" style={{ background: color }} />
@@ -81,9 +82,22 @@ function SyncStatusPill({ provider }: { provider: Provider }) {
   );
 }
 
-function AggregateCard({ series, period }: { series: number[]; period: Period }) {
+function AggregateCard({
+  series,
+  period,
+  budgets,
+  counted,
+  failed,
+}: {
+  series: number[];
+  period: Period;
+  budgets: BudgetOverview | null;
+  counted: number; // providers included in totals
+  failed: number;  // how many of those could not be loaded
+}) {
   const data = series.slice(-period);
   const total = data.reduce((s, v) => s + v, 0);
+  const allFailed = failed > 0 && failed === counted;
 
   return (
     <div className="sv-agg">
@@ -92,14 +106,41 @@ function AggregateCard({ series, period }: { series: number[]; period: Period })
           <div className="sv-agg-title">All API Providers</div>
           <div className="sv-agg-sub">total daily spend</div>
         </div>
-        <div className="sv-head-totals">
-          <div className="sv-totals-amount">
-            <Money value={total} />
+        {!allFailed && (
+          <div className="sv-head-totals">
+            <div className="sv-totals-amount">
+              <Money value={total} />
+            </div>
+            <div className="sv-totals-period">{period}d total</div>
           </div>
-          <div className="sv-totals-period">{period}d total</div>
-        </div>
+        )}
       </div>
-      <DailyBars data={data} color="#1a1a1a" height={90} />
+      {allFailed ? (
+        <div style={{ fontSize: 10.5, color: "var(--mm-warn)", marginTop: 6 }}>
+          Could not load spend for any provider.
+        </div>
+      ) : (
+        <DailyBars data={data} color="var(--mm-text)" height={90} />
+      )}
+      {!allFailed && failed > 0 && (
+        <div style={{ fontSize: 10.5, color: "var(--mm-warn)", marginTop: 6 }}>
+          Not including {failed} provider{failed !== 1 ? "s" : ""} whose spend could not be loaded.
+        </div>
+      )}
+      {budgets?.overall.budget && (
+        <BudgetMeter
+          overview={budgets}
+          status={budgets.overall}
+          scope="All API providers"
+          color="var(--mm-accent)"
+          labelSuffix=" · overall"
+        />
+      )}
+      {budgets && !budgets.overall.budget && (
+        <div className="al-set-budget">
+          <Link className="al-link" to="/alerts" state={{ edit: "overall" }}>Set a budget</Link>
+        </div>
+      )}
     </div>
   );
 }
@@ -107,20 +148,27 @@ function AggregateCard({ series, period }: { series: number[]; period: Period })
 function ProviderCard({
   pd,
   period,
+  budgets,
+  onOpen,
 }: {
   pd: ProviderData;
   period: Period;
+  budgets: BudgetOverview | null;
+  onOpen: () => void;
 }) {
-  const { provider, daily, balance } = pd;
+  const { provider, daily, balance, error } = pd;
   const short = provider.provider_type[0]?.toUpperCase() ?? "?";
   const data = daily.slice(-period);
   const total = data.reduce((s, v) => s + v, 0);
   const avgDay = total / period;
   const last24h = data[data.length - 1] ?? 0;
   const tint = `var(--mm-prov-${provider.provider_type})`;
+  const budgetStatus = budgets?.providers.find((s) => s.provider_id === provider.id);
 
   return (
-    <div className="sv-card">
+    // The whole card is clickable; the button inside is the keyboard and
+    // screen-reader way in, and its clicks bubble up to this handler.
+    <div className="sv-card pd-clickable" onClick={onOpen}>
       <div className="sv-card-head">
         <span
           className={`mm-prov-mark ${provider.provider_type}`}
@@ -129,20 +177,46 @@ function ProviderCard({
           {short}
         </span>
         <div style={{ minWidth: 0 }}>
-          <div className="sv-card-name">{provider.display_name}</div>
+          <div className="sv-card-name">
+            <button
+              type="button"
+              className="pd-card-link"
+              aria-label={`${provider.display_name}${provider.account_label ? ` (${provider.account_label})` : ""}: open details`}
+            >
+              {provider.display_name}
+            </button>
+            <AccountLabel provider={provider} />
+          </div>
           <div className="sv-card-sub">last {period} days</div>
         </div>
-        <div className="sv-head-totals">
-          <div className="sv-totals-amount">
-            <Money value={total} />
+        {!error && (
+          <div className="sv-head-totals">
+            <div className="sv-totals-amount">
+              <Money value={total} />
+            </div>
+            <div className="sv-totals-period">{period}d total</div>
           </div>
-          <div className="sv-totals-period">{period}d total</div>
-        </div>
+        )}
       </div>
 
-      <DailyBars data={data} color={tint} height={84} />
+      {error ? (
+        <div style={{ fontSize: 10.5, color: "var(--mm-warn)", marginTop: 6 }}>
+          Could not load spend. {error}
+        </div>
+      ) : (
+        <DailyBars data={data} color={tint} height={84} />
+      )}
 
-      {balance != null && provider.provider_type !== "anthropic" && provider.provider_type !== "openai" && (
+      {budgets && budgetStatus && (
+        <BudgetMeter
+          overview={budgets}
+          status={budgetStatus}
+          scope={`${provider.display_name}${provider.account_label ? ` (${provider.account_label})` : ""}`}
+          color={tint}
+        />
+      )}
+
+      {!error && balance != null && showsBalance(provider) && (
         <div className="sv-balance">
           <span className="sv-balance-label">Remaining balance</span>
           <span className="sv-balance-val"><Money value={balance} /></span>
@@ -150,89 +224,17 @@ function ProviderCard({
       )}
 
       <div className="sv-card-foot">
-        <div className="sv-stat">
-          <div className="sv-stat-label">Avg / day</div>
-          <div className="sv-stat-val"><Money value={avgDay} /></div>
-        </div>
-        <div className="sv-stat">
-          <div className="sv-stat-label">Last 24 h</div>
-          <div className="sv-stat-val"><Money value={last24h} /></div>
-        </div>
-        <SyncStatusPill provider={provider} />
-      </div>
-    </div>
-  );
-}
-
-// ── x.ai card (monthly bars + balance, period-aligned) ──────────────────
-//
-// x.ai's billing API is monthly-granular (one invoice per calendar month). The
-// card follows the dashboard's period tab:
-//   • 7d / 14d / 30d → current month only (1 bar)
-//   • 90d            → last 3 calendar months (3 bars, oldest→newest)
-// Months with no invoice are backfilled with $0 so the window always shows
-// the same number of bars regardless of activity.
-
-const MONTH_NAMES = [
-  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-function XaiCard({
-  provider,
-  balance,
-  history,
-  period,
-}: {
-  provider: Provider;
-  balance: number | null;
-  history: MonthlySpend[];
-  period: Period;
-}) {
-  const monthsBack = monthsBackForPeriod(period);
-  const months = backfilledMonths(history, monthsBack);
-  const data = months.map((m) => m.amount_usd);
-  const labels = months.map((m) => `${MONTH_NAMES[m.month - 1]} ${String(m.year).slice(-2)}`);
-  const total = data.reduce((s, v) => s + v, 0);
-  const lastMonth = data[data.length - 1] ?? 0;
-  const tint = `var(--mm-prov-${provider.provider_type})`;
-  const periodLabel = monthsBack === 1 ? "this month" : `last ${monthsBack} months`;
-
-  return (
-    <div className="sv-card">
-      <div className="sv-card-head">
-        <span
-          className={`mm-prov-mark ${provider.provider_type}`}
-          style={{ width: 18, height: 18, fontSize: 10, borderRadius: 4 }}
-        >
-          X
-        </span>
-        <div style={{ minWidth: 0 }}>
-          <div className="sv-card-name">{provider.display_name}</div>
-          <div className="sv-card-sub">monthly billing · {periodLabel}</div>
-        </div>
-        <div className="sv-head-totals">
-          <div className="sv-totals-amount"><Money value={total} /></div>
-          <div className="sv-totals-period">{monthsBack}m total</div>
-        </div>
-      </div>
-
-      <DailyBars data={data} labels={labels} color={tint} height={84} />
-
-      <div className="sv-card-foot">
-        <div className="sv-stat">
-          <div className="sv-stat-label">This month</div>
-          <div className="sv-stat-val"><Money value={lastMonth} /></div>
-        </div>
-        <div className="sv-stat">
-          <div className="sv-stat-label">{monthsBack}m total</div>
-          <div className="sv-stat-val"><Money value={total} /></div>
-        </div>
-        {balance != null && (
-          <div className="sv-stat">
-            <div className="sv-stat-label">Remaining</div>
-            <div className="sv-stat-val"><Money value={balance} /></div>
-          </div>
+        {!error && (
+          <>
+            <div className="sv-stat">
+              <div className="sv-stat-label">Avg / day</div>
+              <div className="sv-stat-val"><Money value={avgDay} /></div>
+            </div>
+            <div className="sv-stat">
+              <div className="sv-stat-label">Last 24 h</div>
+              <div className="sv-stat-val"><Money value={last24h} /></div>
+            </div>
+          </>
         )}
         <SyncStatusPill provider={provider} />
       </div>
@@ -247,8 +249,8 @@ function XaiCard({
 // in native credits to avoid misrepresenting cost. See the
 // `feedback-native-unit-over-dollars` memory for the rationale.
 //
-// Sync flow: live-fetch /v1/user/subscription each render (cheap, mirrors the
-// xai card pattern) and read daily credits from the local DB over the period.
+// Sync flow: live-fetch /v1/user/subscription each render (cheap) and read
+// daily credits from the local DB over the period. A paused account is left alone.
 // Zero days are not stored, so we zero-fill across the period for the chart.
 
 function ElevenLabsCard({
@@ -263,16 +265,24 @@ function ElevenLabsCard({
   const [state, setState] = useState<ElevenLabsState | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const paused = provider.sync_paused;
 
   useEffect(() => {
+    if (paused) {
+      setState(null);
+      setError(null);
+      return;
+    }
+    let stale = false;
     const now = nowSec();
     const since = now - period * 86400;
     setLoading(true);
     getElevenLabsState(provider.id, since, now)
-      .then((s) => { setState(s); setError(null); })
-      .catch((e) => setError(typeof e === "string" ? e : "Failed to load ElevenLabs state"))
-      .finally(() => setLoading(false));
-  }, [provider.id, period, syncLastTickAt]);
+      .then((s) => { if (!stale) { setState(s); setError(null); } })
+      .catch((e) => { if (!stale) setError(errorText(e)); })
+      .finally(() => { if (!stale) setLoading(false); });
+    return () => { stale = true; };
+  }, [provider.id, period, syncLastTickAt, paused]);
 
   // Zero-fill daily credits across the period for the chart.
   const dailySeries = useMemo<number[]>(() => {
@@ -306,39 +316,50 @@ function ElevenLabsCard({
           E
         </span>
         <div style={{ minWidth: 0 }}>
-          <div className="sv-card-name">{provider.display_name}</div>
+          <div className="sv-card-name">
+            {provider.display_name}
+            <AccountLabel provider={provider} />
+          </div>
           <div className="sv-card-sub">
             credit usage · last {period} days
             {tierLabel && <span style={{ marginLeft: 6, color: "var(--mm-text-4)" }}>· {tierLabel}</span>}
           </div>
         </div>
-        <div className="sv-head-totals">
-          <div className="sv-totals-amount mm-num">
-            {CREDIT_INT_FORMAT.format(Math.round(total))}
+        {!paused && (
+          <div className="sv-head-totals">
+            <div className="sv-totals-amount mm-num">
+              {CREDIT_INT_FORMAT.format(Math.round(total))}
+            </div>
+            <div className="sv-totals-period">{period}d credits</div>
           </div>
-          <div className="sv-totals-period">{period}d credits</div>
-        </div>
+        )}
       </div>
 
-      {loading && !state ? (
+      {paused ? (
+        <div className="cs-sub">Paused, so ElevenLabs is not asked for current figures. Resume it on the Providers page.</div>
+      ) : loading && !state ? (
         <div style={{ height: 84, animation: "mm-pulse 1.2s ease-in-out infinite", background: "var(--mm-surface-2)", borderRadius: 6 }} />
       ) : (
         <DailyBars data={dailySeries} color={tint} height={84} unit="credits" />
       )}
 
       <div className="sv-card-foot">
-        <div className="sv-stat">
-          <div className="sv-stat-label">Remaining</div>
-          <div className="sv-stat-val mm-num">{CREDIT_INT_FORMAT.format(remaining)} cr</div>
-        </div>
-        <div className="sv-stat">
-          <div className="sv-stat-label">Avg / day</div>
-          <div className="sv-stat-val mm-num">{CREDIT_INT_FORMAT.format(Math.round(avgDay))} cr</div>
-        </div>
-        <div className="sv-stat">
-          <div className="sv-stat-label">Last 24 h</div>
-          <div className="sv-stat-val mm-num">{CREDIT_INT_FORMAT.format(last24h)} cr</div>
-        </div>
+        {!paused && (
+          <>
+            <div className="sv-stat">
+              <div className="sv-stat-label">Remaining</div>
+              <div className="sv-stat-val mm-num">{CREDIT_INT_FORMAT.format(remaining)} cr</div>
+            </div>
+            <div className="sv-stat">
+              <div className="sv-stat-label">Avg / day</div>
+              <div className="sv-stat-val mm-num">{CREDIT_INT_FORMAT.format(Math.round(avgDay))} cr</div>
+            </div>
+            <div className="sv-stat">
+              <div className="sv-stat-label">Last 24 h</div>
+              <div className="sv-stat-val mm-num">{CREDIT_INT_FORMAT.format(last24h)} cr</div>
+            </div>
+          </>
+        )}
         {state && state.current_overage_usd > 0 && (
           <div className="sv-stat">
             <div className="sv-stat-label">Overage</div>
@@ -357,243 +378,55 @@ function ElevenLabsCard({
   );
 }
 
-// ── Claude Code card ──────────────────────────────────────────────────────
-
-function RateLimitBar({ window: w }: { window: RateLimitWindow }) {
-  const pct = Math.min(Math.max(w.percent_used, 0), 100);
-  const resetLabel = w.resets_at ? `Resets in ${timeUntil(w.resets_at)}` : "Reset time unknown";
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
-        <span style={{ color: "var(--mm-text-3)" }}>{w.window_label}</span>
-        <span style={{ fontWeight: 600, color: pct >= 80 ? "var(--mm-err)" : "var(--mm-text)" }}>
-          {Math.round(pct)}%
-        </span>
-      </div>
-      <div style={{ height: 6, borderRadius: 999, background: "var(--mm-border)", overflow: "hidden" }}>
-        <div
-          style={{
-            height: "100%",
-            width: `${pct}%`,
-            background: pct >= 80 ? "var(--mm-err)" : "#cc785c",
-            borderRadius: 999,
-            transition: "width 0.4s ease",
-          }}
-        />
-      </div>
-      <div style={{ fontSize: 10.5, color: "var(--mm-text-4)" }}>{resetLabel}</div>
-    </div>
-  );
-}
-
-type OkResult = Extract<PlanUsageResult, { status: "ok" }>;
-
-const CLAUDE_MIN_FETCH_INTERVAL = 5 * 60; // seconds — avoids back-to-back calls on startup
-
-function ClaudeCodeCard({
-  provider,
-  syncLastTickAt,
-  extraUsageBalance,
-}: {
-  provider: Provider;
-  syncLastTickAt: number | null;
-  extraUsageBalance: number | null;
-}) {
-  const [result, setResult] = useState<PlanUsageResult | null>(null);
-  const lastOk = useRef<OkResult | null>(null);
-  const lastFetchAt = useRef<number>(0);
-  const cachedFetchedAt = useRef<number | null>(null);
-
-  // Guard is inside doFetch so it applies regardless of what triggers the call —
-  // including React StrictMode's double-invoke of mount effects.
-  const doFetch = () => {
-    if (nowSec() - lastFetchAt.current < CLAUDE_MIN_FETCH_INTERVAL) return;
-    lastFetchAt.current = nowSec();
-    getClaudeCodePlanUsage().then((r) => {
-      if (r.status === "ok") {
-        lastOk.current = r;
-        cachedFetchedAt.current = nowSec();
-      }
-      setResult(r);
-    }).catch(() =>
-      setResult({ status: "error", message: "Failed to fetch usage" }),
-    );
-  };
-
-  // On mount: seed lastOk from the DB cache so a rate-limited first fetch has
-  // a value to fall back to, then kick off the live fetch.
-  useEffect(() => {
-    getCachedClaudeCodeResult().then((cached) => {
-      if (cached && cached.result.status === "ok") {
-        lastOk.current = cached.result;
-        cachedFetchedAt.current = cached.fetched_at;
-      }
-    }).finally(() => { doFetch(); });
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (syncLastTickAt) doFetch(); }, [syncLastTickAt]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // When rate-limited, fall back to the last known-good result if available.
-  const display = (result?.status === "rate_limited" && lastOk.current)
-    ? lastOk.current
-    : result;
-
-  const isStale = display?.status === "ok" && result?.status === "rate_limited";
-
-  const planLabel =
-    display?.status === "ok"
-      ? display.subscription_type
-          .replace(/^claude[\s_-]?/i, "Claude ")
-          .replace(/\b\w/g, (c: string) => c.toUpperCase())
-      : null;
-
-  return (
-    <div className="sv-card">
-      <div className="sv-card-head">
-        <span
-          className="mm-prov-mark claude_code"
-          style={{ width: 18, height: 18, fontSize: 10, borderRadius: 4 }}
-        >
-          C
-        </span>
-        <div style={{ minWidth: 0 }}>
-          <div className="sv-card-name">{provider.display_name}</div>
-          <div className="sv-card-sub">Claude Code plan usage</div>
-        </div>
-        {planLabel && (
-          <div style={{ marginLeft: "auto", fontSize: 11, color: "var(--mm-text-3)", whiteSpace: "nowrap" }}>
-            {planLabel}
-          </div>
-        )}
-      </div>
-
-      <div style={{ display: "flex", flexDirection: "column", gap: 12, padding: "4px 0" }}>
-        {display === null && (
-          <div style={{ fontSize: 11, color: "var(--mm-text-4)", textAlign: "center", padding: "12px 0" }}>
-            Loading…
-          </div>
-        )}
-        {display?.status === "ok" && (
-          <>
-            <RateLimitBar window={display.session} />
-            <RateLimitBar window={display.weekly} />
-            {isStale && (
-              <div style={{ fontSize: 10.5, color: "var(--mm-text-4)", textAlign: "center" }}>
-                Showing cached data
-                {cachedFetchedAt.current ? ` from ${formatAge(cachedFetchedAt.current)}` : ""}
-                {" "}— refresh limit reached
-              </div>
-            )}
-          </>
-        )}
-        {extraUsageBalance != null && (
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 8, borderTop: "1px solid var(--mm-border)" }}>
-            <span style={{ fontSize: 11, color: "var(--mm-text-3)" }}>Extra Usage Balance</span>
-            <Money value={extraUsageBalance} />
-          </div>
-        )}
-        {display?.status === "auth_expired" && (
-          <div style={{ fontSize: 11, color: "var(--mm-warn)", textAlign: "center", padding: "8px 0" }}>
-            Claude Code access token expired — run any Claude Code request to refresh it. ModelMeter will pick up the new credentials on the next sync.
-          </div>
-        )}
-        {display?.status === "no_credentials" && (
-          <div style={{ fontSize: 11, color: "var(--mm-text-4)", textAlign: "center", padding: "8px 0" }}>
-            No credentials found — open Claude Code and sign in
-          </div>
-        )}
-        {display?.status === "rate_limited" && (
-          <div style={{ fontSize: 11, color: "var(--mm-text-3)", textAlign: "center", padding: "8px 0" }}>
-            Couldn't load usage data yet — rate limited by Claude.ai
-          </div>
-        )}
-        {display?.status === "error" && (
-          <div style={{ fontSize: 11, color: "var(--mm-err)", textAlign: "center", padding: "8px 0" }}>
-            {display.message}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
 // ── Data fetching ─────────────────────────────────────────────────────────
 
 const MAX_DAYS = 90;
+const DAY = 86400;
 
-// Maps a daily-array index to the calendar (year, month) that day falls in.
-// Index 0 = oldest day, index n-1 = today.
-function dayIndexToYearMonth(i: number, n: number): { year: number; month: number } {
-  const d = new Date();
-  d.setHours(0, 0, 0, 0);
-  d.setDate(d.getDate() - (n - 1 - i));
-  return { year: d.getFullYear(), month: d.getMonth() + 1 };
+/** OpenAI and Anthropic report no prepaid balance, so none is shown for them. */
+function showsBalance(provider: Provider): boolean {
+  return provider.provider_type !== "anthropic" && provider.provider_type !== "openai";
 }
 
-// Spreads each month's total evenly across the days of that month that fall
-// within the daily array's window. Months with no array coverage are skipped.
-// The result is the xai contribution to the daily aggregate.
-function proratedXaiDaily(history: MonthlySpend[], n: number): number[] {
-  const dayYM = Array.from({ length: n }, (_, i) => dayIndexToYearMonth(i, n));
-  const out: number[] = Array(n).fill(0);
-  for (const m of history) {
-    const indices: number[] = [];
-    for (let i = 0; i < n; i++) {
-      if (dayYM[i].year === m.year && dayYM[i].month === m.month) indices.push(i);
+/** Cost per day for the `MAX_DAYS` UTC days from `since`, summed over all models. */
+async function fetchDailyCost(providerId: number, since: number): Promise<number[]> {
+  const detail = await getProviderDetail(providerId, since, since + MAX_DAYS * DAY, "day");
+  const daily = Array(MAX_DAYS).fill(0) as number[];
+  // Placed by bucket timestamp, so the answer's length cannot shift days.
+  detail.buckets.forEach((bucket, i) => {
+    const day = (bucket - since) / DAY;
+    if (day >= 0 && day < MAX_DAYS) {
+      daily[day] = detail.models.reduce((sum, m) => sum + (m.series.cost_usd[i] ?? 0), 0);
     }
-    if (indices.length === 0) continue;
-    const perDay = m.amount_usd / indices.length;
-    for (const i of indices) out[i] += perDay;
-  }
-  return out;
-}
-
-// Returns the most recent `monthsBack` calendar months, oldest-to-newest,
-// filling in $0 for months not present in `history`.
-function backfilledMonths(history: MonthlySpend[], monthsBack: number): MonthlySpend[] {
-  const today = new Date();
-  const result: MonthlySpend[] = [];
-  for (let i = monthsBack - 1; i >= 0; i--) {
-    const d = new Date(today.getFullYear(), today.getMonth() - i, 1);
-    const year = d.getFullYear();
-    const month = d.getMonth() + 1;
-    const found = history.find((m) => m.year === year && m.month === month);
-    result.push({ year, month, amount_usd: found?.amount_usd ?? 0 });
-  }
-  return result;
-}
-
-// How many months of monthly data the xai card shows for each period tab.
-// 7/14/30 → current month only; 90 → last 3 calendar months.
-function monthsBackForPeriod(period: Period): number {
-  return period >= 90 ? 3 : 1;
-}
-
-async function fetchProviderData(provider: Provider): Promise<ProviderData> {
-  // Each daily fetch swallows its own failure (returns 0) so one transient
-  // error in any of MAX_DAYS calls degrades to a single zero bar instead of
-  // blanking the whole provider via Promise.all's all-or-nothing semantics.
-  const dailyPromises = Array.from({ length: MAX_DAYS }, (_, i) => {
-    const { since, until } = dayBoundaries(MAX_DAYS - 1 - i);
-    return getUsageSummary(provider.id, since, until)
-      .then((s) => s?.total_cost_usd ?? 0)
-      .catch(() => 0);
   });
+  return daily;
+}
 
-  const [dailyValues, balanceResult] = await Promise.all([
-    Promise.all(dailyPromises),
-    getLatestBalance(provider.id).catch(() => null),
-  ]);
-
-  const balance = (balanceResult as Balance | null)?.amount_usd ?? null;
-
-  return { provider, daily: dailyValues, balance };
+/** Never rejects: one provider's failure must not blank the others. */
+async function fetchProviderData(provider: Provider, since: number): Promise<ProviderData> {
+  const balanceRequest: Promise<Balance | null> = showsBalance(provider)
+    ? getLatestBalance(provider.id).catch(() => null)
+    : Promise.resolve(null);
+  try {
+    const [daily, balance] = await Promise.all([fetchDailyCost(provider.id, since), balanceRequest]);
+    return { provider, daily, balance: balance?.amount_usd ?? null, error: null };
+  } catch (e) {
+    return { provider, daily: [], balance: null, error: errorText(e) };
+  }
 }
 
 // ── Summary View header sync label ────────────────────────────────────────
 
+/** Nothing is synced: paused for all providers, or for each one of them. */
+const isAllPaused = (providers: Provider[], syncStatus: SyncStatus | null): boolean =>
+  !!syncStatus?.paused || (providers.length > 0 && providers.every((p) => p.sync_paused));
+
 function globalSyncLabel(providers: Provider[], syncStatus: SyncStatus | null): string {
-  if (!syncStatus || syncStatus.indicator === "spinner") return "syncing…";
   const maxTs = providers.reduce<number>((max, p) => Math.max(max, p.last_sync_succeeded_at ?? 0), 0);
+  if (isAllPaused(providers, syncStatus)) {
+    return `syncing is paused${maxTs ? ` · last synced ${relativeTime(maxTs)}` : ""}`;
+  }
+  if (!syncStatus || syncStatus.indicator === "spinner") return "syncing…";
   if (syncStatus.indicator === "amber") return maxTs ? `stale · synced ${relativeTime(maxTs)}` : "stale";
   if (!maxTs) return "never synced";
   return `synced ${relativeTime(maxTs)}`;
@@ -607,25 +440,28 @@ interface Props {
 }
 
 export function Dashboard({ providers, syncStatus }: Props) {
+  const navigate = useNavigate();
   const [period, setPeriod] = useState<Period>(30);
   const [providerData, setProviderData] = useState<ProviderData[]>([]);
   const [loading, setLoading] = useState(true);
-  const [xaiHistory, setXaiHistory] = useState<MonthlySpend[]>([]);
+  const { data: budgets } = useBudgetOverview();
   const [, setTimeTick] = useState(0);
   useEffect(() => {
     const id = setInterval(() => setTimeTick((t) => t + 1), 60_000);
     return () => clearInterval(id);
   }, []);
-  // Split: plan-based providers (claude_code, elevenlabs) have their own cards;
-  // everything else uses the regular data pipeline. Plan-based providers do
+  // Split: Claude subscriptions have their own section and ElevenLabs its own
+  // cards; everything else uses the regular data pipeline. The first two do
   // not contribute to the aggregate $ chart because their native unit isn't USD.
-  const claudeProvider = providers.find((p) => p.provider_type === "claude_code") ?? null;
-  const elevenlabsProvider = providers.find((p) => p.provider_type === "elevenlabs") ?? null;
+  const subscriptionCount = providers.filter((p) => p.provider_type === "claude_code").length;
+  // ElevenLabs can have several accounts; each gets its own card.
+  const elevenlabsProviders = providers.filter((p) => p.provider_type === "elevenlabs");
   const apiProviders = providers.filter(
     (p) => p.provider_type !== "claude_code" && p.provider_type !== "elevenlabs",
   );
-  const planProviderCount = (claudeProvider ? 1 : 0) + (elevenlabsProvider ? 1 : 0);
-  const xaiProvider = apiProviders.find((p) => p.provider_type === "xai") ?? null;
+  // Changes with every sync of an API provider, but not with the checks of
+  // Claude subscriptions, which would needlessly reload all the charts.
+  const apiKey = JSON.stringify(apiProviders);
 
   useEffect(() => {
     if (apiProviders.length === 0) {
@@ -634,39 +470,37 @@ export function Dashboard({ providers, syncStatus }: Props) {
       return;
     }
 
+    let stale = false;
+    // The last of the MAX_DAYS buckets is today (UTC).
+    const since = (Math.floor(nowSec() / DAY) - (MAX_DAYS - 1)) * DAY;
     setLoading(true);
-    Promise.all(apiProviders.map(fetchProviderData))
-      .then(setProviderData)
-      .catch(() => setProviderData([]))
-      .finally(() => setLoading(false));
+    Promise.all(apiProviders.map((p) => fetchProviderData(p, since)))
+      .then((data) => {
+        if (stale) return;
+        setProviderData(data);
+        setLoading(false);
+      });
+    return () => { stale = true; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providers, syncStatus?.last_tick_at]);
-
-  // Fetch xai monthly history once per sync tick so we can both (a) render the
-  // xai card and (b) prorate it into the daily aggregate.
-  useEffect(() => {
-    if (!xaiProvider) { setXaiHistory([]); return; }
-    getXaiMonthlyHistory(xaiProvider.id)
-      .then(setXaiHistory)
-      .catch(() => setXaiHistory([]));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [xaiProvider?.id, syncStatus?.last_tick_at]);
+  }, [apiKey, syncStatus?.last_tick_at]);
 
   const aggregateSeries = useMemo(() => {
-    if (providerData.length === 0 && xaiHistory.length === 0) {
+    // Accounts the user excluded from totals keep their own card but do not
+    // count toward the aggregate, and neither do ones that failed to load.
+    const counted = providerData.filter((pd) => pd.provider.include_in_totals && !pd.error);
+    if (counted.length === 0) {
       return Array(MAX_DAYS).fill(0) as number[];
     }
-    const dailySum = Array.from({ length: MAX_DAYS }, (_, i) =>
-      providerData.reduce((sum, pd) => sum + (pd.daily[i] ?? 0), 0),
+    return Array.from({ length: MAX_DAYS }, (_, i) =>
+      counted.reduce((sum, pd) => sum + (pd.daily[i] ?? 0), 0),
     );
-    // xai has no daily granularity; spread each month's total evenly across
-    // its days within the array's window so the aggregate reflects xai spend.
-    const xaiDaily = proratedXaiDaily(xaiHistory, MAX_DAYS);
-    return dailySum.map((v, i) => v + xaiDaily[i]);
-  }, [providerData, xaiHistory]);
+  }, [providerData]);
+
+  const countedData = providerData.filter((pd) => pd.provider.include_in_totals);
+  const failedCount = countedData.filter((pd) => pd.error).length;
 
   const syncLabel = globalSyncLabel(providers, syncStatus);
-  const dotColor = (!syncStatus || syncStatus.indicator === "spinner")
+  const dotColor = (!syncStatus || syncStatus.indicator === "spinner" || isAllPaused(providers, syncStatus))
     ? "var(--mm-text-3)"
     : syncStatus.indicator === "amber"
       ? "var(--mm-warn)"
@@ -682,14 +516,24 @@ export function Dashboard({ providers, syncStatus }: Props) {
         <div style={{ textAlign: "center" }}>
           <div style={{ fontWeight: 600, marginBottom: 6 }}>No providers configured</div>
           <div style={{ fontSize: 12, color: "var(--mm-text-3)", maxWidth: 260 }}>
-            Add your API keys to start tracking usage and spend across providers.
+            Connect an API provider or a Claude subscription to start tracking usage and spend.
           </div>
+        </div>
+        <div>
+          <div className="cs">
+            <Link className="cs-invite" to="/providers">
+              <KeyRound size={16} aria-hidden="true" />
+              <span className="cs-grow">
+                <span className="cs-strong">Add an API provider</span>
+                <span className="cs-sub"> See its usage and cost, using an API key from your account</span>
+              </span>
+            </Link>
+          </div>
+          <SubscriptionsSection expected={0} allPaused={false} invite />
         </div>
       </div>
     );
   }
-
-  // ── Single render tree (keeps ClaudeCodeCard mounted across loading state changes) ──
 
   return (
     <div className="sv-feed">
@@ -709,31 +553,27 @@ export function Dashboard({ providers, syncStatus }: Props) {
         </div>
       )}
 
-      {/* ── Plan-based providers section ─────────────────────────────────── */}
-      {/* Native unit is quota/credits, not dollars; excluded from the aggregate. */}
-      {planProviderCount > 0 && (
+      <AlertBanner />
+
+      <SubscriptionsSection expected={subscriptionCount} allPaused={syncStatus?.paused ?? false} />
+
+      {/* ── ElevenLabs section ───────────────────────────────────────────── */}
+      {/* Native unit is credits, not dollars; excluded from the aggregate. */}
+      {elevenlabsProviders.length > 0 && (
         <div className="sv-feed-head">
-          <h3>Plan-based</h3>
-          <span className="count">{planProviderCount} configured</span>
+          <h3>Credit plans</h3>
+          <span className="count">{elevenlabsProviders.length} configured</span>
         </div>
       )}
 
-      {/* Claude Code card — always in the same tree position so it never re-mounts */}
-      {claudeProvider && (
-        <ClaudeCodeCard
-          provider={claudeProvider}
-          syncLastTickAt={syncStatus?.last_tick_at ?? null}
-          extraUsageBalance={providerData.find((pd) => pd.provider.provider_type === "anthropic")?.balance ?? null}
-        />
-      )}
-
-      {elevenlabsProvider && (
+      {elevenlabsProviders.map((p) => (
         <ElevenLabsCard
-          provider={elevenlabsProvider}
+          key={p.id}
+          provider={p}
           period={period}
           syncLastTickAt={syncStatus?.last_tick_at ?? null}
         />
-      )}
+      ))}
 
       {/* ── API providers section ────────────────────────────────────────── */}
       {/* Aggregate card sums only API providers (dollar-denominated). */}
@@ -744,26 +584,30 @@ export function Dashboard({ providers, syncStatus }: Props) {
         </div>
       )}
 
-      {!loading && apiProviderCount > 0 && <AggregateCard series={aggregateSeries} period={period} />}
+      {!loading && apiProviderCount > 0 && (
+        <AggregateCard
+          series={aggregateSeries}
+          period={period}
+          budgets={budgets}
+          counted={countedData.length}
+          failed={failedCount}
+        />
+      )}
 
       {/* Loading skeletons or populated cards */}
       {loading && apiProviderCount > 0
         ? apiProviders.map((p) => (
             <div key={p.id} className="sv-card" style={{ height: 196, animation: "mm-pulse 1.2s ease-in-out infinite" }} />
           ))
-        : providerData.map((pd) =>
-            pd.provider.provider_type === "xai" ? (
-              <XaiCard
-                key={pd.provider.id}
-                provider={pd.provider}
-                balance={pd.balance}
-                history={xaiHistory}
-                period={period}
-              />
-            ) : (
-              <ProviderCard key={pd.provider.id} pd={pd} period={period} />
-            ),
-          )
+        : providerData.map((pd) => (
+            <ProviderCard
+              key={pd.provider.id}
+              pd={pd}
+              period={period}
+              budgets={budgets}
+              onOpen={() => navigate(`/provider/${pd.provider.id}`)}
+            />
+          ))
       }
     </div>
   );

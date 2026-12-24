@@ -1,8 +1,25 @@
-import { useEffect, useState } from "react";
-import { Server, Plus, Trash2, CheckCircle, XCircle, Loader, ShieldCheck } from "lucide-react";
-import { Toolbar } from "../components/layout/Toolbar";
-import { addProvider, removeProvider, validateProviderKey } from "../lib/tauri";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { Plus, RefreshCw, Server, X } from "lucide-react";
+import { getSyncStatus, onProviderSyncComplete, triggerSyncAll, triggerSyncProvider } from "../lib/tauri";
 import { type Provider, type ProviderKindMeta, type SyncStatus } from "../lib/types";
+import { refreshClaudeSubscription } from "../lib/subscriptions";
+import { declinedText } from "../components/subscriptions/format";
+import { useSubscriptions } from "../components/subscriptions/hooks";
+import { AddProviderDialog } from "./providers/AddProviderDialog";
+import { EditPanel } from "./providers/EditPanel";
+import {
+  CLAUDE,
+  errorText,
+  fullName,
+  isRunning,
+  isWaitingToRetry,
+  SYNC_POLL_MS,
+  type Outcome,
+} from "./providers/helpers";
+import { OutcomeLine, Spinner } from "./providers/parts";
+import { ProviderRow } from "./providers/ProviderRow";
+import { useProviderOrder } from "./providers/useProviderOrder";
+import "./providers/providers.css";
 
 interface Props {
   providers: Provider[];
@@ -12,525 +29,339 @@ interface Props {
   lastSyncedAt: number | null;
 }
 
-// Tauri 2 invoke errors are plain objects like { message: string }, not Error instances.
-function tauriErrMsg(e: unknown): string {
-  if (typeof e === "string") return e;
-  if (e && typeof e === "object" && "message" in e) return String((e as { message: unknown }).message);
-  return JSON.stringify(e);
-}
+type Editing = { id: number; keyRequest: number };
 
-// ── Per-provider setup instructions ────────────────────────────────────────
-//
-// Some providers expose a fine-grained permission system at key-creation time
-// (currently: ElevenLabs). For those, we show an inline panel before the key
-// input explaining the minimum scope they should grant, so the user creates a
-// truly read-only key on the first try. Where the provider doesn't support
-// scope restriction (OpenAI's read-only admin keys are configured similarly
-// but their UI is already self-explanatory), no panel is shown.
+export function Providers({ providers, onProvidersChanged, providerKinds, syncStatus }: Props) {
+  const [showAdd, setShowAdd] = useState(false);
+  const [editing, setEditing] = useState<Editing | null>(null);
+  /** The panel to open instead, once the user agrees to lose the changes in the open one. */
+  const [switchTo, setSwitchTo] = useState<Editing | null>(null);
+  /** Whether the open panel has unsaved changes. */
+  const unsaved = useRef(false);
+  const [notice, setNotice] = useState<Outcome | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+  const [live, setLive] = useState<SyncStatus | null>(syncStatus);
+  const [requested, setRequested] = useState<ReadonlySet<number>>(new Set());
+  const [syncErrors, setSyncErrors] = useState<Record<number, string>>({});
+  const [startingAll, setStartingAll] = useState(false);
+  const [, tick] = useState(0);
 
-function ProviderSetupNotice({ slug }: { slug: string }) {
-  if (slug === "elevenlabs") {
-    return (
-      <div
-        style={{
-          display: "flex",
-          gap: 9,
-          padding: "10px 11px",
-          borderRadius: 6,
-          background: "var(--mm-accent-soft)",
-          border: "1px solid color-mix(in srgb, var(--mm-accent) 30%, transparent)",
-          fontSize: 11,
-          lineHeight: 1.45,
-          color: "var(--mm-text-2)",
-        }}
-      >
-        <ShieldCheck size={14} style={{ flexShrink: 0, marginTop: 1, color: "var(--mm-accent)" }} />
-        <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
-          <div style={{ fontWeight: 600, color: "var(--mm-text)" }}>
-            Use a read-only key
-          </div>
-          <div>
-            ElevenLabs lets you scope each API key when you create it. ModelMeter only ever reads
-            your subscription quota — it never generates audio or writes anything. Please scope the
-            key narrowly so a leak cannot spend your credits or modify your account.
-          </div>
-          <div>
-            When creating the key on{" "}
-            <span style={{ color: "var(--mm-accent)", fontWeight: 500 }}>
-              elevenlabs.io → Profile → API keys
-            </span>
-            :
-          </div>
-          <ol style={{ margin: 0, paddingLeft: 18, display: "flex", flexDirection: "column", gap: 3 }}>
-            <li>Set <strong>User → Read</strong> to Access</li>
-            <li>Set <strong>every other permission group to No Access</strong> — including Text-to-Speech, Voices, Models, Workspace, etc.</li>
-            <li>Save and paste the resulting <code style={{ fontFamily: "var(--mm-font-mono)", fontSize: 10.5 }}>sk_…</code> key below</li>
-          </ol>
-          <div style={{ color: "var(--mm-text-3)", fontStyle: "italic" }}>
-            If validation fails with "insufficient permission," recreate the key and double-check
-            that User → Read is enabled. A key without that scope cannot read your subscription.
-          </div>
-        </div>
-      </div>
-    );
-  }
-  return null;
-}
+  /** Element to focus once it is on the page, by id. */
+  const focusNext = useRef<string | null>(null);
+  /** Providers whose sync the user asked for, so its result is announced. */
+  const awaited = useRef(new Set<number>());
+  const completions = useRef(0);
 
-// ── Add provider modal ─────────────────────────────────────────────────────
+  const latest = useRef({ providers, onProvidersChanged });
+  latest.current = { providers, onProvidersChanged };
 
-type ValidationState =
-  | { kind: "idle" }
-  | { kind: "validating" }
-  | { kind: "valid" }
-  | { kind: "invalid"; reason: string; adminKeyUrl?: string };
+  useLayoutEffect(() => {
+    if (!focusNext.current) return;
+    const el = document.getElementById(focusNext.current);
+    focusNext.current = null;
+    el?.focus();
+  });
 
-function AddProviderModal({
-  onClose,
-  onAdded,
-  providerKinds,
-}: {
-  onClose: () => void;
-  onAdded: () => void;
-  providerKinds: ProviderKindMeta[];
-}) {
-  const [providerType, setProviderType] = useState<string>(providerKinds[0]?.slug ?? "");
-  const [displayName, setDisplayName] = useState("");
-  const [key, setKey] = useState("");
-  const [auxValue, setAuxValue] = useState("");
-  const [validation, setValidation] = useState<ValidationState>({ kind: "idle" });
-  const [adding, setAdding] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  useEffect(() => setLive(syncStatus), [syncStatus]);
 
-  const selectedKind = providerKinds.find((k) => k.slug === providerType);
-  const keyRequired = selectedKind?.key_required ?? true;
-  const auxLabel = selectedKind?.aux_field_label ?? null;
-  const auxHint = selectedKind?.aux_field_hint ?? null;
-  const auxRequired = auxLabel !== null;
-  const auxForBackend = auxRequired ? auxValue.trim() : null;
-
-  // For providers that need no key, auto-validate as soon as the type is selected.
-  useEffect(() => {
-    if (!keyRequired && !auxRequired) {
-      setValidation({ kind: "validating" });
-      validateProviderKey(providerType, "", null)
-        .then((result) => {
-          if (result.status === "valid") {
-            setValidation({ kind: "valid" });
-          } else if (result.status === "invalid") {
-            setValidation({ kind: "invalid", reason: result.reason });
-          } else {
-            setValidation({ kind: "invalid", reason: `Insufficient permission: ${result.hint}` });
-          }
-        })
-        .catch((e) => setValidation({ kind: "invalid", reason: tauriErrMsg(e) }));
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providerType, keyRequired, auxRequired]);
-
-  const canValidate =
-    keyRequired &&
-    key.trim().length > 0 &&
-    (!auxRequired || auxValue.trim().length > 0) &&
-    validation.kind !== "validating";
-  const canAdd =
-    displayName.trim().length > 0 &&
-    (!keyRequired || key.trim().length > 0) &&
-    (!auxRequired || auxValue.trim().length > 0) &&
-    validation.kind === "valid" &&
-    !adding;
-
-  const handleValidate = async () => {
-    setValidation({ kind: "validating" });
-    setError(null);
+  const refreshStatus = useCallback(async (): Promise<SyncStatus | null> => {
     try {
-      const result = await validateProviderKey(providerType, key.trim(), auxForBackend);
-      if (result.status === "valid") {
-        setValidation({ kind: "valid" });
-      } else if (result.status === "invalid") {
-        setValidation({ kind: "invalid", reason: result.reason });
+      const status = await getSyncStatus();
+      setLive(status);
+      return status;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const refreshAll = useCallback(() => {
+    latest.current.onProvidersChanged();
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  useEffect(() => {
+    const unsub = onProviderSyncComplete((event) => {
+      completions.current++;
+      const id = event.provider_id;
+      const provider = latest.current.providers.find((p) => p.id === id);
+      if (awaited.current.delete(id) && provider) {
+        setAnnouncement(`${fullName(provider)}: sync ${event.status === "succeeded" ? "finished" : "failed"}`);
+      }
+      refreshAll();
+    });
+    return () => {
+      void unsub.then((fn) => fn());
+    };
+  }, [refreshAll]);
+
+  // Follow running syncs, so a row stops spinning even if an event is missed.
+  // There is no event at all when a sync begins to wait for its retry.
+  const anyRunning = providers.some((p) => isRunning(live, p.id));
+  const anyWaiting = providers.some((p) => isWaitingToRetry(live, p.id));
+  const follow = anyRunning || anyWaiting;
+  useEffect(() => {
+    if (!follow) return;
+    const id = setInterval(() => void refreshStatus(), SYNC_POLL_MS);
+    return () => clearInterval(id);
+  }, [follow, refreshStatus]);
+
+  // Keep "2m ago" current.
+  useEffect(() => {
+    const id = setInterval(() => tick((t) => t + 1), 30_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const { data: subscriptions, reload: reloadSubscriptions } = useSubscriptions();
+
+  const { rows, dragId, move, startDrag, rowRef } = useProviderOrder(providers, {
+    onSaved: () => latest.current.onProvidersChanged(),
+    onError: (message) =>
+      setNotice({ tone: "err", text: `The new order was not saved, so the list was put back. ${message}` }),
+  });
+
+  const announcePosition = (p: Provider, index: number) =>
+    setAnnouncement(`${fullName(p)} moved to position ${index + 1} of ${rows.length}`);
+
+  const handleReorderKey = (p: Provider, e: KeyboardEvent) => {
+    const from = rows.findIndex((r) => r.id === p.id);
+    const targets: Record<string, number> = {
+      ArrowUp: from - 1,
+      ArrowDown: from + 1,
+      Home: 0,
+      End: rows.length - 1,
+    };
+    const to = targets[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    const index = move(p.id, Math.max(0, to));
+    if (index === null) {
+      setAnnouncement(`${fullName(p)} is already ${from === 0 ? "first" : "last"}`);
+      return;
+    }
+    setNotice(null);
+    // Moving the row in the DOM can drop focus from its handle.
+    focusNext.current = `pv-handle-${p.id}`;
+    announcePosition(p, index);
+  };
+
+  const syncOne = async (id: number) => {
+    setSyncErrors(({ [id]: _, ...rest }) => rest);
+    setRequested((s) => new Set(s).add(id));
+    awaited.current.add(id);
+    try {
+      const provider = latest.current.providers.find((p) => p.id === id);
+      if (provider?.provider_type === CLAUDE) {
+        // Same as a sync, but tells when the 5-minute rule declines it.
+        const result = await refreshClaudeSubscription(id);
+        if (!result.checked) {
+          awaited.current.delete(id);
+          setNotice({ tone: "ok", text: `${fullName(provider)}: ${declinedText(result)}` });
+        }
+        refreshAll();
       } else {
-        const meta = providerKinds.find((k) => k.slug === providerType);
-        setValidation({
-          kind: "invalid",
-          reason: `Insufficient permission: ${result.hint}`,
-          adminKeyUrl: meta?.key_docs_url ?? undefined,
+        await triggerSyncProvider(id);
+        await refreshStatus();
+      }
+    } catch (e) {
+      awaited.current.delete(id);
+      setSyncErrors((s) => ({ ...s, [id]: errorText(e) }));
+    } finally {
+      setRequested((s) => {
+        const next = new Set(s);
+        next.delete(id);
+        return next;
+      });
+    }
+  };
+
+  const syncAll = async () => {
+    setNotice(null);
+    setSyncErrors({});
+    setStartingAll(true);
+    const before = completions.current;
+    try {
+      await triggerSyncAll();
+      const status = await refreshStatus();
+      // The backend silently ignores a second "sync all" within 30 seconds.
+      const started =
+        !status || completions.current !== before || providers.some((p) => isRunning(status, p.id));
+      if (!started) {
+        const waiting = providers.some((p) => isWaitingToRetry(status, p.id));
+        setNotice({
+          tone: "ok",
+          text: `${waiting ? "A sync was started" : "Everything was synced"} moments ago. Try again in half a minute.`,
         });
       }
     } catch (e) {
-      setValidation({ kind: "invalid", reason: tauriErrMsg(e) });
+      setNotice({ tone: "err", text: `Could not start a sync. ${errorText(e)}` });
+    } finally {
+      setStartingAll(false);
     }
   };
 
-  const handleAdd = async () => {
-    setAdding(true);
-    setError(null);
-    try {
-      await addProvider(providerType, displayName.trim(), key.trim(), auxForBackend);
-      onAdded();
-      onClose();
-    } catch (e) {
-      setError(tauriErrMsg(e));
-      setAdding(false);
-    }
+  const closeEdit = (id: number) => {
+    focusNext.current = `pv-edit-${id}`;
+    setEditing(null);
+    setSwitchTo(null);
   };
 
-  const resetValidation = () => setValidation({ kind: "idle" });
+  /** Opens a panel; asks first if that would lose changes in another one. */
+  const openEdit = (next: Editing) => {
+    if (editing && editing.id !== next.id && unsaved.current) {
+      setSwitchTo(next);
+      return;
+    }
+    setSwitchTo(null);
+    setEditing(next);
+  };
+
+  const closeAdd = () => {
+    focusNext.current = "pv-add";
+    setShowAdd(false);
+  };
+
+  const count = rows.length;
+  const allPaused = count > 0 && rows.every((p) => p.sync_paused);
+  const syncingAll = startingAll || anyRunning;
 
   return (
-    <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "rgba(0,0,0,0.45)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        zIndex: 1000,
-      }}
-      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
-    >
-      <div
-        className="mm-card"
-        style={{
-          width: 380,
-          padding: 20,
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-        }}
-      >
-        <div style={{ fontWeight: 600, fontSize: 13 }}>Add provider</div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <label style={{ fontSize: 11, color: "var(--mm-text-3)", fontWeight: 500 }}>Provider</label>
-          <select
-            className="mm-input"
-            value={providerType}
-            onChange={(e) => {
-              setProviderType(e.target.value);
-              setKey("");
-              setAuxValue("");
-              resetValidation();
-            }}
-            style={{ height: 30, fontSize: 12, appearance: "auto" }}
-          >
-            {providerKinds.map((k) => (
-              <option key={k.slug} value={k.slug}>
-                {k.slug === "claude_code"
-                  ? `${k.display_name} (requires Claude Code installation)`
-                  : k.display_name}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <label style={{ fontSize: 11, color: "var(--mm-text-3)", fontWeight: 500 }}>Display name</label>
-          <input
-            className="mm-input"
-            type="text"
-            placeholder="e.g. My OpenAI key"
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            style={{ height: 30, fontSize: 12 }}
-          />
-        </div>
-
-        <ProviderSetupNotice slug={providerType} />
-
-        {keyRequired ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <label style={{ fontSize: 11, color: "var(--mm-text-3)", fontWeight: 500 }}>
-              {selectedKind?.key_label ?? "API key"}
-            </label>
-            <input
-              className="mm-input"
-              type={selectedKind?.key_is_secret ? "password" : "text"}
-              placeholder="sk-..."
-              value={key}
-              onChange={(e) => { setKey(e.target.value); resetValidation(); }}
-              style={{ height: 30, fontSize: 12 }}
-            />
-            {auxLabel && (
-              <>
-                <label style={{ fontSize: 11, color: "var(--mm-text-3)", fontWeight: 500, marginTop: 4 }}>
-                  {auxLabel}
-                </label>
-                <input
-                  className="mm-input"
-                  type="text"
-                  placeholder="00000000-0000-0000-0000-000000000000"
-                  value={auxValue}
-                  onChange={(e) => { setAuxValue(e.target.value); resetValidation(); }}
-                  style={{ height: 30, fontSize: 12, fontFamily: "var(--mm-font-mono)" }}
-                />
-                {auxHint && (
-                  <div style={{ fontSize: 10.5, color: "var(--mm-text-4)", lineHeight: 1.4 }}>
-                    {auxHint}
-                  </div>
-                )}
-              </>
-            )}
-            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 2 }}>
-              <button
-                className="mm-btn ghost"
-                style={{ height: 30, whiteSpace: "nowrap", fontSize: 11 }}
-                disabled={!canValidate}
-                onClick={handleValidate}
-              >
-                {validation.kind === "validating" ? (
-                  <Loader size={12} style={{ animation: "mm-spin 1s linear infinite" }} />
-                ) : "Validate"}
-              </button>
-            </div>
-            {validation.kind === "valid" && (
-              <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "var(--mm-ok, #22c55e)" }}>
-                <CheckCircle size={12} /> Key is valid
-              </div>
-            )}
-            {validation.kind === "invalid" && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--mm-err)" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                  <XCircle size={12} /> {validation.reason}
-                </div>
-                {validation.adminKeyUrl && (
-                  <div style={{ paddingLeft: 17, color: "var(--mm-text-3)" }}>
-                    Get an admin key at:{" "}
-                    <span style={{ color: "var(--mm-accent)", userSelect: "all" }}>
-                      {validation.adminKeyUrl}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
+    <div className="sv-feed pv" data-pv-scroll>
+      <header className="pv-head">
+        <div className="pv-grow">
+          <h1>Providers</h1>
+          <div className="pv-sub">
+            {count === 0
+              ? "None connected"
+              : `${count} connected${count > 1 ? " · drag a handle to reorder within a dashboard section" : ""}`}
           </div>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            {validation.kind === "validating" && (
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "var(--mm-text-3)" }}>
-                <Loader size={12} style={{ animation: "mm-spin 1s linear infinite" }} />
-                Checking for Claude Code credentials…
-              </div>
-            )}
-            {validation.kind === "valid" && (
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "var(--mm-ok, #22c55e)" }}>
-                <CheckCircle size={12} /> Claude Code credentials found — you're ready to add this provider
-              </div>
-            )}
-            {validation.kind === "invalid" && (
-              <div style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 11, color: "var(--mm-err)" }}>
-                <XCircle size={12} style={{ flexShrink: 0, marginTop: 1 }} />
-                <span>
-                  {validation.reason}
-                  <span style={{ display: "block", marginTop: 4, color: "var(--mm-text-3)" }}>
-                    Open Claude Code and sign in, then come back here.
-                  </span>
-                </span>
-              </div>
-            )}
-          </div>
-        )}
-
-        {error && (
-          <div style={{ fontSize: 11, color: "var(--mm-err)", padding: "6px 8px", background: "color-mix(in srgb, var(--mm-err) 10%, transparent)", borderRadius: 4 }}>
-            {error}
-          </div>
-        )}
-
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
-          <button className="mm-btn ghost" onClick={onClose} disabled={adding}>Cancel</button>
-          <button className="mm-btn primary" onClick={handleAdd} disabled={!canAdd}>
-            {adding ? "Adding…" : "Add provider"}
-          </button>
         </div>
-      </div>
-    </div>
-  );
-}
-
-// ── Provider row ───────────────────────────────────────────────────────────
-
-function ProviderRow({
-  provider,
-  meta,
-  onRemove,
-}: {
-  provider: Provider;
-  meta: ProviderKindMeta | undefined;
-  onRemove: () => void;
-}) {
-  const [confirming, setConfirming] = useState(false);
-  const [removing, setRemoving] = useState(false);
-
-  const displayName = meta?.display_name ?? provider.provider_type;
-  const short = meta?.short ?? provider.provider_type[0]?.toUpperCase() ?? "?";
-  const color = meta?.color ?? "#666";
-
-  const handleRemove = async () => {
-    setRemoving(true);
-    try {
-      await removeProvider(provider.id);
-      onRemove();
-    } catch {
-      setRemoving(false);
-      setConfirming(false);
-    }
-  };
-
-  const statusColor =
-    provider.last_sync_status === "ok"
-      ? "var(--mm-ok, #22c55e)"
-      : provider.last_sync_status === "failed"
-      ? "var(--mm-err)"
-      : "var(--mm-text-4)";
-
-  return (
-    <div
-      className="mm-card"
-      style={{
-        display: "flex",
-        alignItems: "center",
-        padding: "10px 14px",
-        gap: 12,
-      }}
-    >
-      <div
-        style={{
-          width: 28,
-          height: 28,
-          borderRadius: 6,
-          background: color,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          fontSize: 11,
-          fontWeight: 700,
-          color: "#fff",
-          flexShrink: 0,
-        }}
-      >
-        {short}
-      </div>
-
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ fontSize: 12, fontWeight: 600, color: "var(--mm-text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          {provider.display_name}
-        </div>
-        <div style={{ fontSize: 11, color: "var(--mm-text-3)", marginTop: 1 }}>
-          {displayName}
-          <span style={{ marginLeft: 8, color: statusColor }}>
-            {provider.last_sync_status === "ok"
-              ? "Synced"
-              : provider.last_sync_status === "failed"
-              ? "Sync failed"
-              : "Never synced"}
-          </span>
-        </div>
-      </div>
-
-      {confirming ? (
-        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-          <span style={{ fontSize: 11, color: "var(--mm-text-3)" }}>Remove?</span>
+        {count > 0 && (
           <button
-            className="mm-btn ghost"
-            style={{ height: 26, fontSize: 11 }}
-            onClick={() => setConfirming(false)}
-            disabled={removing}
-          >
-            Cancel
-          </button>
-          <button
+            type="button"
             className="mm-btn"
-            style={{ height: 26, fontSize: 11, background: "var(--mm-err)", color: "#fff", border: "none" }}
-            onClick={handleRemove}
-            disabled={removing}
+            disabled={allPaused}
+            aria-disabled={syncingAll || allPaused}
+            onClick={syncingAll ? undefined : () => void syncAll()}
           >
-            {removing ? "Removing…" : "Remove"}
+            {syncingAll ? <Spinner /> : <RefreshCw size={12} aria-hidden="true" />}
+            {syncingAll ? "Syncing…" : "Sync all"}
+          </button>
+        )}
+        <button type="button" id="pv-add" className="mm-btn primary" onClick={() => setShowAdd(true)}>
+          <Plus size={13} aria-hidden="true" /> Add provider
+        </button>
+      </header>
+
+      {live?.paused && count > 0 && (
+        <div className="pv-notice" role="status">
+          Syncing is paused for all providers. Turn it back on from the ModelMeter tray menu.
+        </div>
+      )}
+      {notice && (
+        <div className="pv-notice">
+          <OutcomeLine outcome={notice} />
+          <button type="button" className="mm-iconbtn" aria-label="Dismiss message" onClick={() => setNotice(null)}>
+            <X size={13} aria-hidden="true" />
           </button>
         </div>
-      ) : (
-        <button
-          className="mm-iconbtn"
-          title="Remove provider"
-          onClick={() => setConfirming(true)}
-          style={{ color: "var(--mm-text-4)" }}
-        >
-          <Trash2 size={13} />
-        </button>
       )}
-    </div>
-  );
-}
 
-// ── Providers page ─────────────────────────────────────────────────────────
-
-export function Providers({ providers, onProvidersChanged, providerKinds, syncStatus, lastSyncedAt }: Props) {
-  const [showAdd, setShowAdd] = useState(false);
-
-  return (
-    <>
-      <Toolbar
-        title="Providers"
-        syncStatus={syncStatus}
-        lastSyncedAt={lastSyncedAt}
-        hasProviders={providers.length > 0}
-        onRefresh={() => {}}
-        right={
-          <button className="mm-btn primary" onClick={() => setShowAdd(true)}>
-            <Plus size={13} />
-            Add provider
+      {count === 0 ? (
+        <section className="pv-empty">
+          <Server size={30} strokeWidth={1.5} aria-hidden="true" />
+          <h2>No providers yet</h2>
+          <p>
+            Connect an AI provider account to see its usage and cost here. You need an API key, or a
+            Claude subscription you use with Claude Code.
+          </p>
+          <button type="button" className="mm-btn primary" onClick={() => setShowAdd(true)}>
+            <Plus size={13} aria-hidden="true" /> Add your first provider
           </button>
-        }
-      />
+        </section>
+      ) : (
+        <ul className={`pv-list${dragId !== null ? " reordering" : ""}`} aria-label="Connected providers">
+          {rows.map((p) => {
+            const kind = providerKinds.find((k) => k.slug === p.provider_type);
+            const isEditing = editing?.id === p.id;
+            const subscription = subscriptions?.find((s) => s.id === p.id);
+            return (
+              <ProviderRow
+                key={p.id}
+                provider={p}
+                kind={kind}
+                subscription={subscription}
+                sync={live}
+                syncing={requested.has(p.id) || isRunning(live, p.id)}
+                syncError={syncErrors[p.id] ?? null}
+                editing={isEditing}
+                dragging={dragId === p.id}
+                canReorder={count > 1}
+                onSync={() => void syncOne(p.id)}
+                onToggleEdit={() => (isEditing ? closeEdit(p.id) : openEdit({ id: p.id, keyRequest: 0 }))}
+                onReplaceKey={() =>
+                  openEdit({ id: p.id, keyRequest: isEditing ? editing.keyRequest + 1 : 1 })
+                }
+                onHandlePointerDown={(e) => {
+                  setNotice(null);
+                  startDrag(p.id, e, (index) => announcePosition(p, index));
+                }}
+                onHandleKeyDown={(e) => handleReorderKey(p, e)}
+                rowRef={rowRef(p.id)}
+              >
+                {isEditing && (
+                  <EditPanel
+                    provider={p}
+                    kind={kind}
+                    subscription={subscription}
+                    keyRequest={editing.keyRequest}
+                    unsaved={unsaved}
+                    leaving={switchTo !== null}
+                    onStay={() => setSwitchTo(null)}
+                    onLeave={() => {
+                      setEditing(switchTo);
+                      setSwitchTo(null);
+                    }}
+                    onClose={() => closeEdit(p.id)}
+                    onChanged={() => {
+                      refreshAll();
+                      if (p.provider_type === CLAUDE) void reloadSubscriptions();
+                    }}
+                    onRemoved={(open) => {
+                      if (open) {
+                        focusNext.current = "pv-add";
+                        setEditing(null);
+                        setSwitchTo(null);
+                      }
+                      setAnnouncement(`${fullName(p)} removed`);
+                      refreshAll();
+                    }}
+                    onLateOutcome={(o) => setNotice({ ...o, text: `${fullName(p)}: ${o.text}` })}
+                  />
+                )}
+              </ProviderRow>
+            );
+          })}
+        </ul>
+      )}
 
-      <div style={{ flex: 1, overflow: "auto", padding: "var(--mm-pad)", display: "flex", flexDirection: "column", gap: 8 }}>
-        {providers.length === 0 ? (
-          <div
-            style={{
-              flex: 1,
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 16,
-              padding: 24,
-              color: "var(--mm-text-4)",
-            }}
-          >
-            <Server size={32} strokeWidth={1.5} />
-            <div style={{ textAlign: "center" }}>
-              <div style={{ fontWeight: 600, fontSize: 13, color: "var(--mm-text-3)", marginBottom: 6 }}>
-                No providers yet
-              </div>
-              <div style={{ fontSize: 12, maxWidth: 260 }}>
-                Add an OpenAI or Anthropic API key to start tracking usage and spend.
-              </div>
-            </div>
-            <button className="mm-btn primary" onClick={() => setShowAdd(true)}>
-              <Plus size={13} />
-              Add provider
-            </button>
-          </div>
-        ) : (
-          providers.map((p) => (
-            <ProviderRow
-              key={p.id}
-              provider={p}
-              meta={providerKinds.find((k) => k.slug === p.provider_type)}
-              onRemove={onProvidersChanged}
-            />
-          ))
-        )}
+      <div className="pv-footnote">
+        Keys are stored in your operating system’s credential store, never in the database or the
+        config file.
       </div>
+
+      <div id="pv-reorder-help" className="pv-hidden">
+        Press the up or down arrow key to move this provider. Home and End move it to the top or bottom.
+      </div>
+      <div className="pv-hidden" role="status" aria-live="polite">{announcement}</div>
 
       {showAdd && (
-        <AddProviderModal
-          onClose={() => setShowAdd(false)}
-          onAdded={onProvidersChanged}
+        <AddProviderDialog
+          providers={providers}
           providerKinds={providerKinds}
+          onClose={closeAdd}
+          onAdded={refreshAll}
         />
       )}
-    </>
+    </div>
   );
 }

@@ -1,4 +1,8 @@
 import { useLocation, useNavigate } from "react-router-dom";
+import { Bell } from "lucide-react";
+import { useAlerts } from "../alerts/AlertsContext";
+import { ADD_SUBSCRIPTION } from "../subscriptions/format";
+import "../alerts/alerts.css";
 
 // 17×17 stroked SVGs matching the design spec (1.3–1.5 stroke-width)
 function IcoDashboard() {
@@ -42,15 +46,19 @@ function IcoCog() {
 interface RailBtnProps {
   active?: boolean;
   title: string;
+  /** Accessible name, when it says more than the title. */
+  label?: string;
   onClick: () => void;
   children: React.ReactNode;
 }
 
-function RailBtn({ active, title, onClick, children }: RailBtnProps) {
+function RailBtn({ active, title, label, onClick, children }: RailBtnProps) {
   return (
     <button
       className={`sv-side-btn${active ? " active" : ""}`}
       title={title}
+      aria-label={label}
+      aria-current={active ? "page" : undefined}
       onClick={onClick}
     >
       {children}
@@ -66,15 +74,22 @@ export function Sidebar({ onRefresh }: Props) {
   const location = useLocation();
   const navigate = useNavigate();
 
-  const isDashboard = location.pathname === "/";
+  // The provider detail screen is part of the dashboard.
+  const isDashboard = location.pathname === "/" || location.pathname.startsWith("/provider/");
+  const isProviders = location.pathname === "/providers" || location.pathname === ADD_SUBSCRIPTION;
+  const isAlerts = location.pathname === "/alerts";
   const isSettings = location.pathname === "/settings";
+
+  const { data: alerts } = useAlerts();
+  const count = alerts?.active.length ?? 0;
+  const paused = alerts?.paused ?? false;
 
   return (
     <nav className="sv-side" aria-label="Main navigation">
       <RailBtn active={isDashboard} title="Dashboard" onClick={() => navigate("/")}>
         <IcoDashboard />
       </RailBtn>
-      <RailBtn title="Add provider" onClick={() => navigate("/providers")}>
+      <RailBtn active={isProviders} title="Add provider" onClick={() => navigate("/providers")}>
         <IcoPlus />
       </RailBtn>
       <RailBtn title="Sync now" onClick={onRefresh}>
@@ -83,6 +98,19 @@ export function Sidebar({ onRefresh }: Props) {
 
       <div className="sv-side-spacer" />
 
+      <RailBtn
+        active={isAlerts}
+        title="Alerts"
+        label={`Alerts, ${count} active${paused ? ", paused" : ""}`}
+        onClick={() => navigate("/alerts")}
+      >
+        <Bell size={17} strokeWidth={2} aria-hidden="true" />
+        {count > 0 && (
+          <span className={`al-badge${paused ? " paused" : ""}`} aria-hidden="true">
+            {count > 99 ? "99+" : count}
+          </span>
+        )}
+      </RailBtn>
       <RailBtn active={isSettings} title="Settings" onClick={() => navigate("/settings")}>
         <IcoCog />
       </RailBtn>

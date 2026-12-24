@@ -5,6 +5,54 @@ All notable changes to ModelMeter will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-24
+
+### Added
+- **Budgets and alerts**: monthly budgets per account and overall, and alerts for
+  budget levels, projected overruns, daily spikes, Claude plan limits, ElevenLabs
+  credits and failing syncs. Includes an Alerts page, a bell with a count in the
+  sidebar, a banner on the dashboard, a tray badge, desktop notifications and
+  quiet hours.
+- **Provider detail page** for OpenAI and Anthropic, opened from the dashboard
+  card: cost, tokens and requests by model, per day or hour.
+- **Provider management**: add, rename, reorder, pause or remove providers, and
+  test or replace a key without losing history. A key is checked with the
+  provider before it is saved.
+- **Several accounts** of the same provider.
+- **Several Claude subscriptions** side by side. Each additional account has its
+  own Claude Code sign-in, by default in `~/.claude-accounts/<name>`.
+- The database is copied to `modelmeter.db.pre-v8.bak` before the upgrade changes
+  its format.
+- Only one copy of the app runs at a time; starting it again brings the running
+  window forward.
+- The version is shown in the title bar and in a new About section in Settings.
+
+### Changed
+- **Claude usage is read through your installed Claude Code** (its built-in
+  `/usage` report, at no cost) about every five minutes; ModelMeter no longer
+  reads Claude Code's stored sign-in token. Needs Claude Code 2.1.273 or later.
+  An existing Claude entry becomes the default subscription.
+- Anthropic and OpenAI key fields are labelled **Admin API key** and explain,
+  while you enter the key, which kind of key works.
+- The dashboard asks the backend once per provider instead of once per day shown.
+
+### Fixed
+- **Anthropic costs were 100 times too high**: Anthropic reports amounts in cents
+  and 1.3 read them as dollars.
+- **OpenAI and Anthropic daily costs kept only one line item** per model and day
+  instead of the sum. After the upgrade, ModelMeter fetches cost history again to
+  correct the stored days, within the retention period.
+- Totals no longer count part of a day or hour twice. 1.3 could store a partial
+  first day or hour next to the complete one.
+- A failure to open the database at startup now shows an error message instead of
+  closing silently.
+- Chart bars were invisible or low-contrast in the dark theme.
+- **macOS: keys are now saved in the Keychain.** Earlier macOS builds kept the
+  database key and API keys in memory only, so they were lost when the app quit.
+- Building on macOS or Linux from a fresh clone no longer stops looking for the
+  Windows OpenSSL folder (`deps/`): the setting in `.cargo/config.toml` now
+  applies to Windows builds only.
+
 ## [1.3.0] - 2026-05-15
 
 ### Added
@@ -98,5 +146,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 17 frontend smoke tests with Vitest and `@testing-library/react` covering the setup wizard, dashboard, and settings pages.
 - Performance budget verified: `get_usage_summary` over 10 000 records completes in under 200 ms.
 
+[1.4.0]: https://github.com/rupprath/modelmeter/releases/tag/v1.4
 [1.3.0]: https://github.com/rupprath/modelmeter/releases/tag/v1.3
 [1.0.0]: https://github.com/rupprath/modelmeter/releases/tag/v1.0.0

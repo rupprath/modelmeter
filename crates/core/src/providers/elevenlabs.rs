@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 use super::{
     build_clients, check_status, map_reqwest_err, resolve_creds, unix_now, Balance, BoxFuture,
-    BucketGranularity, CostSource, CredsAccessor, InvalidReason, KeyValidation, Provider,
+    BucketGranularity, CostSource, CreditReading, CredsAccessor, InvalidReason, KeyValidation, Provider,
     ProviderDescriptor, ProviderError, TimeRange, UsageRecord,
 };
 
@@ -124,6 +124,17 @@ pub struct SubscriptionState {
     pub fetched_at: i64,
 }
 
+impl SubscriptionState {
+    /// The part the credits alert is about.
+    pub fn credits(&self) -> CreditReading {
+        CreditReading {
+            used: self.character_count,
+            limit: self.character_limit,
+            resets_at: Some(self.next_reset_unix).filter(|t| *t > 0),
+        }
+    }
+}
+
 impl From<SubscriptionResponse> for SubscriptionState {
     fn from(r: SubscriptionResponse) -> Self {
         let overage_usd = r
@@ -148,11 +159,11 @@ impl From<SubscriptionResponse> for SubscriptionState {
 // ProviderDescriptor
 // ---------------------------------------------------------------------------
 
-fn build(creds: CredsAccessor, _aux: Option<&str>) -> Box<dyn Provider> {
+fn build(creds: CredsAccessor) -> Box<dyn Provider> {
     Box::new(ElevenLabsProvider::new(creds))
 }
 
-fn build_with_key(key: Zeroizing<String>, _aux: Option<&str>) -> Box<dyn Provider> {
+fn build_with_key(key: Zeroizing<String>) -> Box<dyn Provider> {
     Box::new(ElevenLabsProvider::new(move || Ok(key.clone())))
 }
 
@@ -163,11 +174,11 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     color: "#7c3aed",
     key_docs_url: Some("https://elevenlabs.io/app/settings/api-keys"),
     key_label: "API Key",
+    key_help: None,
     key_is_secret: true,
     key_required: true,
-    aux_field_label: None,
-    aux_field_hint: None,
-    aux_field_validator: None,
+    allows_multiple: true,
+    reports_cost_usd: false,
     build,
     build_with_key,
 };
@@ -271,19 +282,17 @@ impl Provider for ElevenLabsProvider {
             })?;
 
             // With no breakdown_type, ElevenLabs returns a single "All" series.
-            // If for some reason it's missing, treat as empty.
-            let values: Vec<f64> = body
+            // The series can legitimately be missing or shorter than `time` when
+            // the requested window contains a bucket with no recorded usage
+            // (e.g. a short re-sync window with zero activity today). Zero-pad
+            // to match `time.len()` and rely on the `credits == 0` skip below.
+            let mut values: Vec<f64> = body
                 .usage
                 .get("All")
                 .cloned()
                 .unwrap_or_default();
-
-            if values.len() != body.time.len() {
-                return Err(ProviderError::InconsistentResponse(format!(
-                    "elevenlabs/character-stats: time len ({}) != usage len ({})",
-                    body.time.len(),
-                    values.len()
-                )));
+            if values.len() < body.time.len() {
+                values.resize(body.time.len(), 0.0);
             }
 
             let mut records = Vec::new();
@@ -328,6 +337,10 @@ impl Provider for ElevenLabsProvider {
     /// exposed via the dedicated `get_elevenlabs_state` Tauri command instead.
     fn fetch_balance(&self) -> BoxFuture<'_, Result<Option<Balance>, ProviderError>> {
         Box::pin(async move { Ok(None) })
+    }
+
+    fn fetch_credits(&self) -> BoxFuture<'_, Result<Option<CreditReading>, ProviderError>> {
+        Box::pin(async move { Ok(Some(self.fetch_subscription_state().await?.credits())) })
     }
 }
 
@@ -419,7 +432,7 @@ mod tests {
     #[test]
     fn key_prefix_check_rejects_other_shapes() {
         assert!("sk_abc123".starts_with(KEY_PREFIX));
-        assert!(!"xai-token-abc".starts_with(KEY_PREFIX));
+        assert!(!"token-abc".starts_with(KEY_PREFIX));
         assert!(!"sk-proj-abc".starts_with(KEY_PREFIX));
     }
 
@@ -428,5 +441,6 @@ mod tests {
         assert_eq!(DESCRIPTOR.slug, "elevenlabs");
         assert!(DESCRIPTOR.key_required);
         assert!(DESCRIPTOR.key_is_secret);
+        assert!(DESCRIPTOR.allows_multiple);
     }
 }

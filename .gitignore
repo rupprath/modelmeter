@@ -9,3 +9,4 @@ tmp/
 deps/
 **/__pycache__/
 *.pyc
+todo.md

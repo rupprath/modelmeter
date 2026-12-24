@@ -40,7 +40,7 @@ interface Props {
   unit?: "currency" | "credits";
 }
 
-export function DailyBars({ data, color = "#1a1a1a", height = 84, padTop = 10, currency = 'USD', labels, unit = "currency" }: Props) {
+export function DailyBars({ data, color = "var(--mm-text)", height = 84, padTop = 10, currency = 'USD', labels, unit = "currency" }: Props) {
   const svgRef = useRef<SVGSVGElement>(null);
   const [hover, setHover] = useState<HoverState | null>(null);
 

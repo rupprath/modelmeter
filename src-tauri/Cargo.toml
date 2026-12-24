@@ -13,7 +13,14 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 modelmeter-core = { path = "../crates/core" }
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# Windows toasts for alerts. Held at 2.4: 2.5+ requires tauri 2.12, and the Tauri
+# CLI refuses to build when the tauri crate and the @tauri-apps/api npm package
+# (2.11 here) differ in minor version. Working toast buttons need 2.6+.
+tauri-plugin-notification = "~2.4"
+# Keeps a second copy of the app from starting. Held at 2.4 for the same reason:
+# 2.5+ requires tauri 2.12.
+tauri-plugin-single-instance = "~2.4"
 tauri-build = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true
@@ -25,6 +32,13 @@ zeroize.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
 chrono.workspace = true
+
+# Registers the app's notification identity; see alerts::register_notification_identity.
+# Already in the dependency tree through tauri-build.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+# The message box of startup_error; already in the dependency tree through tauri.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

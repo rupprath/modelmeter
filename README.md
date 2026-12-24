@@ -4,7 +4,12 @@ A free, open-source desktop application that aggregates AI provider API usage an
 
 ## What it does
 
-ModelMeter polls each provider's usage and billing endpoints on a configurable schedule and shows balances, cost breakdowns, and spending trends in one customisable dashboard. No code instrumentation, no traffic proxy, no third-party data routing — your API keys stay on your machine and only ever talk to the provider that owns them.
+ModelMeter polls each provider's usage and billing endpoints on a configurable schedule and shows balances, cost breakdowns, and spending trends in one customisable dashboard. No code instrumentation, no traffic proxy, no third-party data routing — your API keys are sent only to the provider that owns them. For Claude subscriptions, ModelMeter runs the Claude Code program installed on your computer, which contacts Anthropic with your Claude sign-in.
+
+- **Dashboard** — spend per provider and in total, Claude plan limits, and ElevenLabs credits.
+- **Detail screen** for each OpenAI and Anthropic account, opened from its dashboard card — cost, tokens and requests by model, per day or hour.
+- **Providers screen** — add, rename, reorder, pause or remove providers, and replace their keys. A key is checked with the provider before it is saved.
+- **Budgets and alerts** — monthly budgets per account and overall, an alerts screen, and desktop notifications when something needs your attention.
 
 ## Supported providers
 
@@ -12,39 +17,45 @@ ModelMeter polls each provider's usage and billing endpoints on a configurable s
 |---|---|---|---|
 | OpenAI | v1 | USD | Admin API key |
 | Anthropic | v1 | USD | Admin API key |
-| Claude (Claude Code) | v1 | % quota | Claude Code OAuth — no API key required |
-| x.ai (Grok) | v1 | USD | Read-only Management Key (`xai-token-…`) |
+| Claude (Claude Code) | v1 | % quota | Your Claude Code sign-in — no API key required |
 | ElevenLabs | v1 | credits | Read-only API key (`sk_…`, User: Read scope only) |
 
-ModelMeter groups providers by native unit on the dashboard. Dollar-denominated providers (OpenAI, Anthropic, x.ai) appear under **API providers** and contribute to the aggregate spend chart. Plan-based providers (Claude Code, ElevenLabs) appear under **Plan-based** and are shown in their native unit — quota percentages for Claude Code, credits for ElevenLabs.
+You can add several accounts of each provider, and several Claude subscriptions.
+
+ModelMeter groups providers by native unit on the dashboard. Dollar-denominated providers (OpenAI, Anthropic) appear under **API providers** and contribute to the aggregate spend chart, unless you exclude an account from the totals. Claude subscriptions appear under **Claude subscriptions** as percentages of their limits, and ElevenLabs under **Credit plans** in credits.
 
 ## Setting up Claude (Claude Code)
 
-The Claude provider shows your Claude Pro or Max plan's rate-limit consumption — the same session and weekly usage percentages that Claude Code's `/usage` command displays.
+The Claude provider shows how much of your Claude plan's usage limits is used — the same figures that Claude Code's `/usage` command displays. You can add several subscriptions, for example a personal and a work one.
 
 **Requirements:**
 
-- Claude Code installed on your machine (any installation method — npm global, winget, Scoop, etc.)
-- A Claude Pro or Max subscription
-- Signed in to Claude Code at least once (so the OAuth credentials exist at `~/.claude/.credentials.json`)
+- Claude Code **2.1.273 or later** installed on your machine. The native installation is recommended. If ModelMeter does not find it, you can set its location.
+- A Claude subscription, signed in to Claude Code
 
-**No API key is needed.** ModelMeter reuses the OAuth credentials that Claude Code already stored when you logged in. The credentials file is never modified — ModelMeter reads it read-only.
+**Adding a subscription**
 
-**Adding the provider:**
+1. On the Providers screen choose **Add provider**, select **Claude subscription** and click **Continue**.
+2. To add the account Claude Code is already signed in to on this computer, click **Add** under **Default Claude Code sign-in**.
+3. To add a further account, under **Add another account** enter a name such as `Work`. ModelMeter proposes a profile folder, which you can change. Click **Continue**, then **Open sign-in**, finish Claude Code's sign-in in your browser, and click **Add subscription**.
 
-1. Open **Providers** → **Add provider** → select **Claude**
-2. ModelMeter will detect your Claude Code installation automatically and pre-fill the path. If it cannot find it, enter the full path to the `claude` executable (e.g. `C:\Users\you\AppData\Roaming\npm\claude.cmd`)
-3. Click **Validate** — this confirms the executable runs and your credentials are valid
-4. Enter a display name and click **Add provider**
+On Windows the sign-in opens in a console window. On other systems ModelMeter shows the command to run in a terminal.
+
+**How readings are taken**
+
+ModelMeter runs your installed Claude Code and asks it for its usage report: `claude -p /usage` with structured output, in an empty folder, without tools, MCP servers or your settings. This is a built-in command of Claude Code: it uses no tokens and costs nothing. ModelMeter also runs `claude auth status` to see which account is signed in, and `claude --version`.
+
+- ModelMeter never reads Claude Code's credentials, and never sees your password or sign-in token.
+- Each subscription is checked at most once every 5 minutes. The only exceptions are the first reading and the one after you sign in again.
+- The usage report is marked experimental by Anthropic. If there is any sign that Claude Code ran the request as a prompt, which would count toward your plan, ModelMeter stops asking for all subscriptions until Claude Code is updated or you choose to check again. It also stops if two requests in a row, at least 5 minutes apart, do not finish in time, but then tries again by itself every hour. If Claude Code gives no report for one subscription three times in a row, that subscription is checked once an hour.
+
+**Several subscriptions**
+
+Claude Code keeps accounts apart by configuration folder (`CLAUDE_CONFIG_DIR`). The first subscription normally uses the default Claude Code sign-in; each further one gets a folder of its own, by default `~/.claude-accounts/<name>` (on Windows `%USERPROFILE%\.claude-accounts\<name>`), in which you sign in once with Claude Code's own sign-in. Sign-ins last about 30 days. Removing a subscription from ModelMeter leaves its folder and sign-in as they are.
 
 **What is displayed:**
 
-The Dashboard shows two progress bars, updated on demand (on load and on each manual refresh):
-
-- **Session (5hr)** — percentage of the 5-hour rolling usage window consumed, with time until it resets
-- **Weekly (7 day)** — percentage of the 7-day usage window consumed, with time until it resets
-
-If your session expires, re-authenticate by opening Claude Code.
+One bar for each limit your plan has, with the time it resets — for example the 5-hour session, the 7-day limit for all models, and 7-day limits for single models — and your extra usage, if enabled.
 
 ## Why administrative API keys are required
 
@@ -54,7 +65,7 @@ ModelMeter reads usage and billing data from each provider's management-tier API
 
 A standard API key (an OpenAI `sk-proj-…` project key, a regular Anthropic `sk-ant-api-…` key) only authorizes inference calls. It cannot read your organization's usage metrics or cost report because those endpoints sit behind a separate permission boundary that only admin-tier credentials can cross.
 
-When you enter a non-admin key, ModelMeter detects the insufficient permissions during key validation and shows you the correct URL to create an admin key for that provider.
+When you enter a non-admin key, ModelMeter detects the insufficient permissions during key validation and tells you which kind of key is needed and where to create it.
 
 ## Getting your admin key
 
@@ -68,9 +79,11 @@ Create one at: https://platform.openai.com/settings/organization/admin-keys
 
 ### Anthropic
 
-Anthropic uses Admin API keys (`sk-ant-admin-…` prefix), available only on organization accounts — personal accounts do not have access to the Admin API at all. Standard API keys (`sk-ant-api-…`) only authorize inference calls and cannot read usage or cost data.
+Anthropic gives usage and cost data only to an Admin API key, which starts with `sk-ant-admin`. A regular API key (`sk-ant-api…`) only authorizes inference calls and is refused.
 
-Create one at: https://console.anthropic.com/settings/admin-keys
+Create one in the Claude Console under **Settings → Admin keys**. Only an admin of a Claude Console organization can create it. An individual account has to set up an organization first, under **Settings → Organization**. No Enterprise plan is needed.
+
+See Anthropic's page: https://platform.claude.com/docs/en/manage-claude/admin-api-keys
 
 ### ElevenLabs
 
@@ -86,33 +99,13 @@ ElevenLabs reports usage in **credits**, not dollars. Their per-credit dollar va
    - Critically: Text-to-Speech, Speech-to-Speech, Speech-to-Text, Voices (write), Models, and every other group should be **No Access**
 4. Name the key something memorable (e.g. "ModelMeter — read-only") and create it
 5. Copy the key — it starts with `sk_` and is shown only once
-6. Paste it into the **API Key** field in ModelMeter's Add Provider modal
+6. Paste it into the **API Key** field in ModelMeter's **Add provider** dialog
 
 If you paste a key with a different prefix or a key that lacks User: Read, ModelMeter detects the mismatch during validation and shows you the specific scope to enable.
 
-### x.ai (Grok)
-
-x.ai has two distinct kinds of API key, and ModelMeter needs the second one:
-
-- **Inference keys** (`xai-…` prefix) — created at console.x.ai → **API Keys**. Used to call Grok models. **Will not work in ModelMeter** — they have no billing permissions.
-- **Management keys** (`xai-token-…` prefix) — created at console.x.ai → **Settings** → **Management Keys**. Required for billing reads.
-
-**Generating the management key:**
-
-1. Open [console.x.ai](https://console.x.ai)
-2. Click **Settings** in the sidebar
-3. Click **Management Keys**
-4. Click **Create New Management Key**
-5. **IMPORTANT — make it read-only.** When given the option, choose **Read-only** access. ModelMeter only ever reads billing data and never writes anything. A read-only key cannot top up your account, modify your billing, or make any change at all if it were ever compromised. There is no good reason to give ModelMeter a writable management key.
-6. Name the key something memorable (e.g. "ModelMeter — read-only") and create it
-7. Copy the key — it starts with `xai-token-` and is shown only once
-8. Paste it into the **Management Key** field in ModelMeter's Add Provider modal
-
-If you paste an inference key (`xai-…` without the `-token-` part) by mistake, ModelMeter detects the prefix and shows a message directing you to the Management Keys page.
-
 ### A note on read-only admin keys
 
-Read-only admin keys limit the blast radius of a compromised key to data exposure only — they cannot be used to modify your account or make changes on your behalf. OpenAI and x.ai both support this today and we strongly recommend using it for both. Anthropic does not currently offer a read-only variant of their admin keys, so a full admin key is required there for now. We will update this documentation if that changes.
+Read-only admin keys limit the blast radius of a compromised key to data exposure only — they cannot be used to modify your account or make changes on your behalf. OpenAI supports this today and we strongly recommend using it. Anthropic does not currently offer a read-only variant of their admin keys, so a full admin key is required there for now. We will update this documentation if that changes.
 
 ## A note on API design
 
@@ -162,7 +155,7 @@ If any of these providers add a REST balance endpoint, please open an issue.
 ## Platform
 
 - **Windows** — Windows 10 (build 1803) and later
-- **macOS** — macOS 10.15 (Catalina) and later *(untested — builds are produced but have not been verified on real hardware)*
+- **macOS** — macOS 10.15 (Catalina) and later *(untested — builds are produced but have not been verified on real hardware)*. The sign-in for an additional Claude subscription is started from a terminal command that the app shows.
 
 ## Getting started
 
@@ -172,7 +165,7 @@ If any of these providers add a REST balance endpoint, please open an issue.
 
 Or browse all releases on the [Releases page](https://github.com/rupprath/modelmeter/releases). No installer, no runtime dependencies, no admin rights required.
 
-On first launch a short setup wizard walks you through entering your API keys and choosing which providers to track.
+On first launch, add your first provider: an API key, or a Claude subscription you use with Claude Code.
 
 > **Note:** Releases are currently unsigned. Windows may show a SmartScreen warning — click "More info" then "Run anyway." On macOS, right-click the app, choose Open, then click Open.
 
@@ -201,22 +194,62 @@ The path is pre-configured in `.cargo/config.toml`. macOS does not need this ste
 
 For full build details, coding standards, and CI workflow see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Checking for updates
+
+ModelMeter does not check for updates automatically. This is deliberate — see [Security model](#security-model) — the application never contacts the author or any release server, so it has no way to know whether a newer build exists.
+
+To see what version you are on, open **Settings** in the app: the current version is shown in the title bar next to "ModelMeter" and again in the **About** section at the bottom of the Settings page.
+
+To see whether a newer release is available, open the GitHub releases page in your browser:
+
+```
+https://github.com/rupprath/modelmeter/releases
+```
+
+If a newer version is listed, download the new `.exe` from the releases page and replace the one you are running. Your data lives in the OS user-data directory (see below) — replacing the binary does not affect your providers, keys, or usage history.
+
 ## Data directory
 
-ModelMeter stores its configuration, encrypted keys, and local database in the OS user-data directory — not alongside the binary, so the binary can be moved or updated without losing data.
+ModelMeter keeps its data outside the program file, so the binary can be moved or updated without losing anything.
 
-| OS | Path |
+| OS | Data directory |
 |---|---|
 | Windows | `%APPDATA%\modelmeter` |
 | macOS | `~/Library/Application Support/modelmeter` |
+
+Everything the app keeps, and where:
+
+| Where | What |
+|---|---|
+| Data directory | `config.toml` (settings); `modelmeter.db` (the encrypted database) with its `modelmeter.db-wal` and `modelmeter.db-shm` files; `modelmeter.db.pre-v8.bak` (copy made before an upgrade from 1.3); `claude-code-empty` (an empty working folder that Claude Code is run in); `modelmeter-startup-error.txt` (only if the database could not be opened) |
+| Windows Credential Manager or macOS Keychain (service name `modelmeter`) | The database key and your provider API keys |
+| `~/.claude-accounts/<name>/` | Claude Code's configuration folder and sign-in for each additional Claude subscription (default location). Written by Claude Code, not by ModelMeter |
+| `%LOCALAPPDATA%\net.omega.modelmeter\` (Windows) | The WebView2 cache of the app window |
+| Registry, `HKCU\Software\Classes\AppUserModelId\net.omega.modelmeter` (Windows) | The name shown on desktop notifications |
+
+To remove everything: quit ModelMeter from its tray menu, then delete the program, the folders and registry key above, and the `modelmeter` entries in Windows Credential Manager (on macOS, in Keychain Access). The default Claude Code sign-in belongs to Claude Code; leave it unless you want to sign out of Claude Code too.
 
 ## Local database
 
 ModelMeter stores usage and billing data in a local SQLite database (`modelmeter.db` in the data directory above). The database is the primary source of truth for everything shown on the dashboard — balances, cost breakdowns, and spending trends are all read from it rather than fetched live on demand.
 
-On first sync, ModelMeter backfills the previous 30 days of history from each provider. Subsequent syncs are incremental: the database records when each provider last synced successfully, and the next sync fetches only the gap from that timestamp to now. This means if the app is closed for weeks, the next sync will recover all the missing data automatically — as far back as the provider's API allows. The one exception is Claude Code, whose API only exposes live rate-limit percentages with no historical endpoint; that data exists solely in the local database and is lost if the database is deleted.
+On first sync, ModelMeter backfills the previous 30 days of history from each provider. Subsequent syncs are incremental: the database records when each provider last synced successfully, and the next sync fetches only the gap from that timestamp to now. This means if the app is closed for weeks, the next sync will recover all the missing data automatically — as far back as the provider's API allows. The one exception is Claude subscriptions: Claude Code only reports current percentages; ModelMeter keeps the latest reading of each subscription, not a history.
 
-Usage records are retained for 90 days by default (configurable in Settings, up to 1 GB). After each sync, records older than the retention window are pruned automatically. If the database grows past the size limit, the oldest records are trimmed first. Deleting the database is safe in the sense that the app will recreate it on next launch, but historical data older than 30 days cannot be recovered from providers, and Claude Code history cannot be recovered at all.
+Usage records are retained for 90 days by default, and the database is limited to 1 GB by default; both can be changed in Settings. After each sync, records older than the retention window are pruned automatically. If the database grows past the size limit, the oldest records are trimmed first. Deleting the database is safe in the sense that the app will recreate it on next launch, but historical data older than 30 days cannot be recovered from providers, and Claude subscriptions have to be added again.
+
+### Restoring the pre-upgrade backup
+
+When a new version of ModelMeter has to change the format of the database, it first saves a copy of it in the data directory. For the upgrade from version 1.3 or earlier the copy is called `modelmeter.db.pre-v8.bak`. If you want to go back:
+
+1. Quit ModelMeter from its tray menu (**Quit ModelMeter**). Closing the window is not enough.
+2. In the data directory (Windows: `%APPDATA%\modelmeter`, macOS: `~/Library/Application Support/modelmeter`), delete `modelmeter.db`, `modelmeter.db-wal` and `modelmeter.db-shm`. The last two may not exist. If they do, they must go: SQLite would apply newer changes in them to the restored file and damage it.
+3. Copy `modelmeter.db.pre-v8.bak` to `modelmeter.db`. If there is also a `modelmeter.db.pre-v8.bak-wal`, copy it to `modelmeter.db-wal`.
+4. Start the **previous** version of ModelMeter. The new version would upgrade the restored database again.
+
+What to know about the backup:
+
+- It holds the database only, not your API keys, which are in the system's credential store.
+- It is encrypted like the database itself and can only be opened with the database key in the credential store of the same user account. The exception: if you upgrade from a version so old that its database was not encrypted yet, the backup is not encrypted either. Delete it once you no longer need it.
 
 ## First-run security warning
 
@@ -232,7 +265,7 @@ ModelMeter does not create shortcuts itself. To pin on Windows: right-click the 
 
 ## Sync interval
 
-The default sync interval is 15 minutes. This is configurable in Settings from 1 minute to 1 day. Usage and billing endpoints are not metered — polling is free.
+The default sync interval is 15 minutes. This is configurable in Settings from 1 minute to 1 day. Claude subscriptions are checked every 5 minutes instead, whatever the setting. Usage and billing endpoints are not metered — polling is free.
 
 ## Limitations
 
@@ -240,9 +273,11 @@ The default sync interval is 15 minutes. This is configurable in Settings from 1
 
 - **Provider reporting delays.** Usage and cost data is fetched from each provider's own API. Providers typically delay reporting by 15–60 minutes or more, so figures in ModelMeter will always lag behind real-time consumption by at least that much. For authoritative billing information, check your provider's dashboard directly.
 
+- **Claude readings.** They are taken only while the app is running, at most once every 5 minutes per subscription, and they depend on a usage report that Anthropic marks as experimental. A Claude Code update can change or break it.
+
 - **Stale data when sync fails.** If ModelMeter cannot reach a provider's API the sync status indicator turns amber, and the figures shown may be hours old. Do not treat them as current until the indicator returns to green.
 
-- **No spending alerts in v1.** This release has no threshold notifications. The app does not warn you when spend is rising — you must open it and look. If the app is minimised to the system tray and you are not actively checking it, you will not be alerted to unexpected usage.
+- **Alerts warn, they do not stop spending.** You can set monthly budgets per account and overall, and be alerted to budget levels, a projected overrun, a daily spike, Claude plan limits, ElevenLabs credits and failing syncs, with system notifications (and quiet hours) and a badge on the tray icon. Budgets are soft: ModelMeter cannot block usage. Alerts are only evaluated while the app is running, including in the tray, not after you quit it, and they are as late as the provider's data. Notifications are text only, without buttons; to snooze or dismiss an alert, open the app.
 
 - **Always verify on your provider's dashboard.** Use ModelMeter to spot trends and get a quick overview. Use your provider's own billing page for decisions about spend limits, budget controls, or anything with financial consequences.
 
@@ -250,26 +285,27 @@ The default sync interval is 15 minutes. This is configurable in Settings from 1
 
 ### No data collected — by design
 
-ModelMeter collects no telemetry, usage statistics, crash reports, or analytics of any kind. Nothing is ever transmitted to the author or any third party.
+ModelMeter collects no telemetry, usage statistics, crash reports, or analytics of any kind. ModelMeter itself only contacts the APIs of the providers you configure, and never the author or any analytics service.
 
-This is intentional: **we do not know how many people use this project, and we do not want to know.** There is no analytics SDK, no "phone home" on startup, no ping to a release server, and no dependency that phones home on our behalf. The network activity list for ModelMeter at runtime is exactly: the provider API endpoints you have configured.
+This is intentional: **we do not know how many people use this project, and we do not want to know.** There is no analytics SDK, no "phone home" on startup, and no ping to a release server.
+
+To read a Claude subscription, ModelMeter runs the Claude Code program installed on your computer, which contacts Anthropic with your Claude sign-in, as it does when you use it yourself. ModelMeter starts it with Claude Code's own opt-outs set for usage metrics, error reporting and automatic updates (`DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `DISABLE_AUTOUPDATER`) and without your Claude or Anthropic environment variables, and asks for the usage report without loading your Claude Code settings, tools or MCP servers. ModelMeter never reads Claude Code's stored sign-in itself. Claude Code is Anthropic's program: what it sends is not under ModelMeter's control.
 
 ### What is sent where
 
 | Destination | What is sent | When |
 |---|---|---|
 | Your AI provider (OpenAI, Anthropic) | Your admin API key for that provider, over TLS | Each sync cycle, to fetch usage/billing data |
-| api.anthropic.com | OAuth access token already stored by Claude Code, over TLS | When the Claude provider refreshes, to fetch rate-limit usage |
-| management-api.x.ai | Your x.ai management key, over TLS | Each sync cycle, to fetch the prepaid balance |
+| Anthropic, through your installed Claude Code | Nothing by ModelMeter itself: it runs Claude Code, which contacts Anthropic with your Claude sign-in | For each Claude subscription: usage readings at most every 5 minutes, and when you add it or sign in |
 | api.elevenlabs.io | Your ElevenLabs API key (`sk_…`, read-only User scope), over TLS | Each sync cycle, to fetch subscription quota and daily credit usage |
-| Anywhere else | Nothing | Never |
+| Anywhere else | Nothing by ModelMeter itself | Never |
 
 ### Key storage
 
 API keys are never stored in plain text.
 
-- **Windows** — keys are encrypted using [DPAPI](https://learn.microsoft.com/en-us/windows/win32/seccng/cng-dpapi) via Windows Credential Manager. The encryption key is derived from your Windows login credentials and is tied to your user account on that machine. The encrypted blobs are written to `%APPDATA%\modelmeter`; cleartext key material never touches disk.
-- **macOS** — keys are stored in the system [Keychain](https://support.apple.com/guide/security/keychain-data-protection-secb0694df1a/web) under the service name `modelmeter`, protected by your macOS user account credentials.
+- **Windows** — keys are stored in Windows Credential Manager under the service name `modelmeter`, which encrypts them for your Windows user account. ModelMeter does not write them to any file of its own.
+- **macOS** — keys are stored in the system [Keychain](https://support.apple.com/guide/security/keychain-data-protection-secb0694df1a/web) under the service name `modelmeter`, protected by your macOS user account credentials. Builds before 1.4 did not do this: they kept keys in memory only.
 
 ### Key lifecycle in memory
 
@@ -285,15 +321,15 @@ On upgrade from a build that predates database encryption, the existing plaintex
 
 ### If the OS keystore becomes unavailable
 
-ModelMeter cannot function without access to the OS keystore because both API keys and the database encryption key are stored there. If the keystore is unavailable or the entries are missing, you will see an error on startup or at sync time.
+ModelMeter cannot function without access to the OS keystore because both API keys and the database encryption key are stored there. If the keystore is unavailable or the entries are missing, you will see an error message on startup or at sync time.
 
 **Common causes and fixes:**
 
 | Situation | Fix |
 |---|---|
-| Windows Credential Manager entries deleted | Re-add your providers in Settings. The database will be re-encrypted with a new key on next open (existing data is lost if the old encryption key is gone). |
+| Windows Credential Manager entries deleted | If only API keys are missing, replace them on the Providers screen. If the database key is gone, the existing database cannot be opened: delete `modelmeter.db`, `modelmeter.db-wal` and `modelmeter.db-shm` and add your providers again. |
 | macOS Keychain locked or access denied | Unlock your Keychain in **Keychain Access → login**. If ModelMeter was denied access, open Keychain Access, find the `modelmeter` entries, and grant access. |
-| Migrated to a new machine | Export your API keys from the provider dashboards and re-add them in Settings on the new machine. The database does not transfer — usage history will rebuild from the next sync. |
+| Migrated to a new machine | Export your API keys from the provider dashboards and re-add them on the Providers screen on the new machine. The database does not transfer — usage history will rebuild from the next sync. |
 | User profile corruption (Windows) | Restore your Windows user profile or re-enter API keys from a new profile. |
 
 ### What ModelMeter does not do
@@ -302,7 +338,8 @@ ModelMeter cannot function without access to the OS keystore because both API ke
 - No auto-update check or version-ping
 - No usage or feature-event tracking
 - No bundled analytics library
-- No outbound connection except to the provider endpoints you configure
+- No outbound connection of its own except to the provider APIs you configure (Claude Code, which ModelMeter runs for Claude subscriptions, makes its own)
+- No reading of Claude Code's credentials. The account details Claude Code reports (email, organization, plan) are stored only in the encrypted local database
 
 ### Caveats
 
@@ -316,6 +353,12 @@ Standard OS hygiene applies: enable a strong account password, enable full-disk 
 ## Screenshots
 
 ![ModelMeter dashboard](screenshots/modelmeter-screenshot.png)
+
+## Contact
+
+ModelMeter is built and maintained by Rob Rupprath. For questions, feedback, or anything else about the app, reach out at rob@omega.net.
+
+For bug reports and feature requests, opening an issue on the [GitHub repository](https://github.com/rupprath/modelmeter/issues) is the best way to get them tracked.
 
 ## License
 

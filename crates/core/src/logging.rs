@@ -91,9 +91,58 @@ pub fn redact_if_key(s: &str) -> Cow<'_, str> {
     Cow::Owned(result)
 }
 
+/// Masks what may identify a person or give access: e-mail addresses, and
+/// letter-and-digit strings of 20 characters or more (tokens, keys, ids).
+/// For error texts of other programs, which can contain either.
+pub fn mask_private(s: &str) -> String {
+    const LONG: usize = 20;
+    let is_token_char = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '+' | '=' | '/');
+    let is_address_char = |c: char| c.is_alphanumeric() || "@.-_+%'".contains(c);
+
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(first) = rest.chars().next() {
+        let address_end = rest.find(|c| !is_address_char(c)).unwrap_or(rest.len());
+        let token_end = rest.find(|c| !is_token_char(c)).unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        let (mask, end) = if rest[..address_end].contains('@') {
+            ("[EMAIL]", address_end)
+        } else if token.split('/').any(|part| {
+            part.chars().count() >= LONG && part.chars().any(|c| c.is_ascii_digit())
+        }) {
+            ("[REDACTED]", token_end)
+        } else {
+            let end = token_end.max(first.len_utf8());
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        };
+        out.push_str(mask);
+        rest = &rest[end..];
+    }
+    redact_if_key(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_and_tokens_are_masked_and_ordinary_text_is_kept() {
+        for (text, masked) in [
+            ("signed in as jane.doe+x@example.co.uk (Max)", "signed in as [EMAIL] (Max)"),
+            ("user:<a@b.example>, org", "user:<[EMAIL]>, org"),
+            ("token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.x", "[REDACTED].[REDACTED].x"),
+            ("org 0b9c1e52-7a41-4c55-9d2e-0a1b2c3d4e5f failed", "org [REDACTED] failed"),
+            ("bad key sk-ant-short", "bad key [REDACTED]"),
+            ("Error: ENOENT, open '/home/x/.claude/settings.json'", "Error: ENOENT, open '/home/x/.claude/settings.json'"),
+            ("C:\\Users\\x\\modelmeter.db.pre-v8.bak: Zugriff verweigert — é", "C:\\Users\\x\\modelmeter.db.pre-v8.bak: Zugriff verweigert — é"),
+            ("internationalization-configuration", "internationalization-configuration"),
+            ("", ""),
+        ] {
+            assert_eq!(mask_private(text), masked);
+        }
+    }
 
     #[test]
     fn openai_key_is_redacted() {
